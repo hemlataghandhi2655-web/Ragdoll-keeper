@@ -1,4 +1,4 @@
--- Ragdoll Soccer | Auto Goalkeeper v22  (Delta, mobile)
+-- Ragdoll Soccer | Auto Goalkeeper v23  (Delta, mobile)
 -- Full source. Run it with the loader (RagdollKeeper_loader.lua) so its size never matters:
 --   put this file in Delta's workspace folder (where RagdollGK_log.txt gets saved) and run the loader.
 -- Walks / sprints / dives your keeper through normal inputs only. No teleports, nothing written to the ball.
@@ -19,6 +19,14 @@
 --     Every shot logs where he was facing vs where the ball went, so the next log shows if it works
 --   * comes further off the line (up to 12) when the ball is 20-50 studs out: the same body
 --     covers more of the shooter's angle
+-- v23 (from your log - no more freezes, 0 STUCK lines; 4 saves, 2 goals - both from point-blank,
+--   143 and 80 studs/s, 0.1-0.2s to react. On #18 the read said +17.5 and the ball went +18.8,
+--   but walking at 19 you were still 10 studs short):
+--   * sprint is back, without the freeze: on a phone it now TAPS the game's sprint button instead
+--     of holding a finger on it. The first tap is a test: if your speed jumps (31 instead of 19)
+--     the button is a toggle and it gets used, tapped off again when the run is over. If the tap
+--     does nothing it logs that and leaves sprint off for the rest of the session. It only ever
+--     taps sprint OFF if it turned it on itself, so your own sprint is left alone
 -- v22 (from your log - no goals, all 3 dives went the right way, but your keeper was FROZEN
 --   for most of the match): it kept telling you to move (sprint on) and you moved ~0.1 stud/s,
 --   once for a full minute, and on shot #5 you were still stuck 15 studs wide. Every time it let
@@ -65,7 +73,7 @@
 --     studs off in depth), no dive under 0.08s (useless, you were still lying from it when the
 --     next shot came), and 2s between dives
 
-local VERSION = "v22"   -- shown on the panel title, in the log and in the error box
+local VERSION = "v23"   -- shown on the panel title, in the log and in the error box
 
 local function showStartError(msg)
     msg = tostring(msg)
@@ -132,9 +140,9 @@ local cfg = {
     diveSpeed   = 28,      -- studs/s a dive covers (your logs: ~12 studs in 0.4s): dive no earlier than needed
     manualHold  = 0.6,     -- seconds the keeper waits after you let go of the stick
     diveWindow  = 0.9,     -- dive as soon as a shot is out of walking range, up to this far out
-    -- hold sprint while it has ground to make up. OFF on phones: holding a virtual finger on the
-    -- sprint button froze your keeper in v21 (you can still switch it on with the chip)
-    sprint      = not game:GetService("UserInputService").TouchEnabled,
+    -- sprint while it has ground to make up. On a phone the sprint button is TAPPED (toggle),
+    -- never held: a held virtual finger froze your keeper in v21
+    sprint      = true,
     sprintKey   = "LeftShift",
     walk        = "move",  -- "move" / "moveto" / "keys"
     autoGoal    = true,    -- find your goal by itself when you become keeper
@@ -775,19 +783,65 @@ local function findSprintButton()
     end
 end
 
+-- phone sprint = TAP the button (a toggle), never hold it. state: untested / toggle / broken
+local sprintTap = { state = "untested", lastTap = 0, ours = false, taps = {} }
+local FAST = 26   -- BaseMoveSpeed at or above this = sprinting (walk 19, sprint 31 in your logs)
+local function curSpeed()
+    local b = body()
+    return b and b.cm and tonumber(b.cm.BaseMoveSpeed) or nil
+end
+local function tapSprint(why)
+    local now = os.clock()
+    sprintTap.lastTap = now
+    table.insert(sprintTap.taps, now)
+    while #sprintTap.taps > 0 and now - sprintTap.taps[1] > 10 do table.remove(sprintTap.taps, 1) end
+    if #sprintTap.taps > 8 then
+        sprintTap.state = "broken"
+        log("sprint: 8 taps in 10s and it won't settle - leaving sprint off")
+        return
+    end
+    tapButton(sprintBtn)
+    if sprintTap.state == "untested" then
+        local before = curSpeed() or 0
+        task.delay(0.4, function()
+            local after = curSpeed() or 0
+            if sprintTap.state ~= "untested" then return end
+            if after >= FAST and after > before + 3 then
+                sprintTap.state = "toggle"
+                sprintTap.ours = true
+                log(string.format("sprint: tapping %s works (speed %.0f -> %.0f) - using it", sprintBtn and sprintBtn.Name or "?", before, after))
+            else
+                sprintTap.state = "broken"
+                log(string.format("sprint: a tap on %s didn't speed you up (%.0f -> %.0f) - sprint stays off this session",
+                    sprintBtn and sprintBtn.Name or "?", before, after))
+            end
+        end)
+    end
+end
 function setSprint(on)
-    if on == sprinting then return end
-    sprinting = on
-    if os.clock() - lastSprintScan > 3 then findSprintButton() end
-    if not VIM then return end
-    if sprintBtn and sprintBtn.Parent then
-        local p, sz = sprintBtn.AbsolutePosition, sprintBtn.AbsoluteSize
-        local inset = game:GetService("GuiService"):GetGuiInset()
-        if on then markVirtual(p.X + sz.X / 2, p.Y + sz.Y / 2 + inset.Y) end
-        vTouch(4200, on and 0 or 2, p.X + sz.X / 2, p.Y + sz.Y / 2 + inset.Y)
-    elseif not touchDevice then
+    if not VIM then sprinting = false return end
+    if not touchDevice then
+        -- pc: hold the sprint key
+        if on == sprinting then return end
+        sprinting = on
         local kc = Enum.KeyCode[cfg.sprintKey]
         if kc then pcall(VIM.SendKeyEvent, VIM, on, kc, false, game) end
+        return
+    end
+    if os.clock() - lastSprintScan > 3 then findSprintButton() end
+    local spd = curSpeed()
+    local fast = spd ~= nil and spd >= FAST
+    sprinting = fast
+    if sprintTap.state == "broken" or not (sprintBtn and sprintBtn.Parent) or spd == nil then return end
+    if os.clock() - sprintTap.lastTap < 0.6 then return end
+    if on and not fast then
+        tapSprint("on")
+        if sprintTap.state == "toggle" then sprintTap.ours = true end
+    elseif not on and fast and sprintTap.ours then
+        tapSprint("off")         -- only switch OFF a sprint it switched on itself
+        sprintTap.ours = false
+    elseif not fast then
+        sprintTap.ours = false
     end
 end
 
