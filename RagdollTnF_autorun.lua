@@ -1,4 +1,15 @@
 -- Ragdoll Track n Field | Auto Run v4  (Delta, mobile) - sprints done the Realistic Athletics way
+-- v7 (your pole vault log): the recorder caught the vault bar - VaultHUD RunUpBar, your marker
+--   "You" slides toward a 14px "Green" takeoff zone. v6 found it but skipped it as "too slow to be
+--   a timing needle" (40 px/s) and that also switched off the run-up taps, so it did nothing. Your
+--   takeoff went in at the end of the runway, past the green -> "TOO LATE!", score 0.
+--   * presses JUMP as the marker hits the middle of the green (it read "PRESS JUMP TO VAULT!")
+--   * after each press it checks where the marker really was when the game took it, logs it
+--     (TIMING: ... IN / missed the green, + px late / - early) and fixes its timing next attempt
+--   * if jump doesn't register it tries the next way (RUN, space key, screen) on the next attempt
+--   * taps RUN through the run-up, logs how fast the marker moves with the taps
+--   * same bar logic for javelin aim / long jump if they use a marker + green zone
+--   * recorder ignores the lobby icon wobble, confetti and the results screen
 -- v6 (your 800m + 60m log):
 --   * the start boost never fired: after heat 1 the race clock kept counting, v5 took that as a
 --     gun and "ran" through RESULTS, so it was still mid-fake-race when you got in the blocks for
@@ -53,7 +64,7 @@
 -- (still: every press sends ClickLog to the server and the game has an anti-cheat. Nothing here
 --  hides from it; auto turns itself off if the server sends an anti-cheat message)
 
-local VERSION = "v6"
+local VERSION = "v7"
 
 local function showStartError(msg)
     msg = tostring(msg)
@@ -880,14 +891,32 @@ goNow = function(how, force)
     end)
 end
 
--- ===================== field events (v5) =====================
--- javelin: "TAP WHEN IT'S IN THE GREEN" aim needle -> JavelinInput("aim", 0..1), run-up, throw.
--- long jump: "CLICK TO RUN FASTER", "JUMP!" at the board. pole vault: "TAP RUN TO RUN FASTER",
--- then a takeoff timing thing -> VaultInput("takeoff", t, 0.894 = how well you hit it, ...).
-local F = { phase = nil, qteDone = false, qteTries = 0, qteMethod = 1, lastQteTap = -10, jumped = false,
+-- ===================== field events (v7) =====================
+-- pole vault (from your v6 log): VaultHUD.Canvas.RunUpBar = a run-up bar. "You" is your marker
+-- sliding along it (~40 px/s), "Green" is the takeoff zone (14 px wide), "JUMP HERE" floats over it.
+-- "PRESS JUMP TO VAULT!" shows just before the green. press jump with You inside Green, or it's
+-- "TOO LATE!" -> VaultInput("takeoff", t, 0 ...). a good one was VaultInput(.., 0.894, ..).
+-- javelin: "TAP WHEN IT'S IN THE GREEN" needle -> JavelinInput("aim", 0..1), run-up, throw.
+-- long jump: "CLICK TO RUN FASTER", "JUMP!" at the board.
+-- same idea everywhere: a marker moving along a bar with a green zone -> press as it hits the
+-- middle of the green. it measures where the marker really was when the game took the press and
+-- corrects its timing for the next attempt.
+local NOT_RACE = { "result", "ceremony", "intermission", "lobby", "vote", "voting", "break", "podium", "award",
+    "waiting", "loading", "next" }
+local function activePhase(ph)
+    local p = string.lower(ph or "")
+    if p == "" or p == "?" then return true end
+    for _, w in ipairs(NOT_RACE) do
+        if p:find(w, 1, true) then return false end
+    end
+    return true
+end
+
+local F = { phase = nil, qteDone = false, qteTries = 0, lastQteTap = -10, jumped = false,
     lastSend = nil, layoutLogged = {}, hist = {}, promptSeen = {}, runTaps = 0, runClicks = 0,
-    runMode = 1, runCheckAt = 0 }
-local QTE_METHODS = { "RUN button", "jump button", "screen centre" }
+    runMode = 1, runCheckAt = 0, qte = nil, qteGaveUp = false, prompt = "", pending = nil,
+    cal = {}, methodFor = {}, methodIdx = {}, runLog = 0, runStart = nil, runBase = nil, markerV = 0 }
+local QTE_METHODS = { "RUN button", "jump button", "jump key", "screen centre" }
 local RUN_MODES = { "screen 16/s", "direct", "screen 9/s long press" }
 local clickCount = 0
 
@@ -909,7 +938,7 @@ local function refreshPromptLabels(now)
 end
 local function readPrompts(now)
     refreshPromptLabels(now)
-    local p = { runFaster = false, inGreen = false, jumpNow = false, text = nil }
+    local p = { runFaster = false, inGreen = false, jumpNow = false, pressJump = false, text = nil }
     for _, d in ipairs(promptLabels) do
         if d.Parent and d.Text ~= "" then
             local t = string.lower(d.Text)
@@ -917,10 +946,12 @@ local function readPrompts(now)
             local rf = t:find("run faster", 1, true) ~= nil
             local ig = t:find("in the green", 1, true) ~= nil
             local jn = compact == "jump!" or compact == "jump!!"
-            if (rf or ig or jn) and visibleChain(d) then
+            local pj = t:find("press jump", 1, true) ~= nil or t:find("tap jump", 1, true) ~= nil
+            if (rf or ig or jn or pj) and visibleChain(d) then
                 p.runFaster = p.runFaster or rf
                 p.inGreen = p.inGreen or ig
                 p.jumpNow = p.jumpNow or jn
+                p.pressJump = p.pressJump or pj
                 p.text = d.Text
             end
         end
@@ -928,17 +959,26 @@ local function readPrompts(now)
     return p
 end
 
--- ---- GUI motion recorder: what appears / moves on screen during field events ----
--- (the vault timing thing never showed up in v4's log because it isn't named like a bar)
-local GM = { objs = {}, scanAt = -10, snap = {}, vis = {}, changes = {}, lastLog = 0, appearLog = 0, stepAt = -10 }
+-- ---- GUI recorder: what appears / moves on screen during field events (skips the lobby wobble) ----
+local GM_IGNORE = { "LobbyPassButtons", "Confetti", "TouchGui", "Timer", "CoinHud", "ScoresWindow", "Donate",
+    "DailyQuest", "SideHud" }
+local function gmIgnored(d)
+    local full = d:GetFullName()
+    for _, w in ipairs(GM_IGNORE) do
+        if full:find(w, 1, true) then return true end
+    end
+    return false
+end
+local GM = { objs = {}, scanAt = -10, snap = {}, vis = {}, changes = {}, lastLog = 0, appearLog = 0, stepAt = -10,
+    newCount = 0, newPhase = nil }
 local function gmRefresh(now)
     if now - GM.scanAt < 1.5 then return end
     GM.scanAt = now
     GM.objs = {}
     for _, sg in ipairs(pg:GetChildren()) do
-        if sg:IsA("ScreenGui") and sg.Enabled and sg.Name ~= GUI_NAME then
+        if sg:IsA("ScreenGui") and sg.Enabled and sg.Name ~= GUI_NAME and sg.Name ~= "Confetti" and sg.Name ~= "TouchGui" then
             for _, d in ipairs(sg:GetDescendants()) do
-                if d:IsA("GuiObject") then
+                if d:IsA("GuiObject") and not gmIgnored(d) then
                     GM.objs[#GM.objs + 1] = d
                     if #GM.objs >= 1200 then break end
                 end
@@ -946,14 +986,22 @@ local function gmRefresh(now)
         end
     end
 end
+local function shortName(d)
+    return (d:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", ""))
+end
+local function gmLogNew(kind, d)
+    if GM.newPhase ~= curPhase then GM.newPhase, GM.newCount = curPhase, 0 end
+    if GM.newCount >= 25 then return end
+    GM.newCount = GM.newCount + 1
+    local ap, as = d.AbsolutePosition, d.AbsoluteSize
+    log(string.format("%s: %s [%s %.0fx%.0f @%.0f,%.0f]", kind, shortName(d), d.ClassName, as.X, as.Y, ap.X, ap.Y))
+end
 connect(pg.DescendantAdded, function(d)
-    if alive and curKind == "field" and d:IsA("GuiObject") and not d:FindFirstAncestor(GUI_NAME) then
+    if alive and curKind == "field" and activePhase(curPhase) and d:IsA("GuiObject") and not d:FindFirstAncestor(GUI_NAME) then
         task.defer(function()
-            if d.Parent and visibleChain(d) and os.clock() - GM.appearLog > 0.05 then
+            if d.Parent and not gmIgnored(d) and visibleChain(d) and os.clock() - GM.appearLog > 0.05 then
                 GM.appearLog = os.clock()
-                local ap, as = d.AbsolutePosition, d.AbsoluteSize
-                log(string.format("gui new: %s [%s %.0fx%.0f @%.0f,%.0f]", d:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", ""),
-                    d.ClassName, as.X, as.Y, ap.X, ap.Y))
+                gmLogNew("gui new", d)
             end
         end)
     end
@@ -962,13 +1010,11 @@ local function gmKey(d)
     local ap, as = d.AbsolutePosition, d.AbsoluteSize
     return math.floor(ap.X) .. "," .. math.floor(ap.Y) .. "," .. math.floor(as.X) .. "," .. math.floor(as.Y) .. "," .. math.floor(d.Rotation)
 end
-local function shortName(d)
-    return (d:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", ""))
-end
 local function gmStep(now)
     if now - GM.stepAt < 0.05 then return end
     GM.stepAt = now
     gmRefresh(now)
+    local active = activePhase(curPhase)
     for _, d in ipairs(GM.objs) do
         if d.Parent then
             local key = gmKey(d)
@@ -981,10 +1027,9 @@ local function gmStep(now)
             end
             GM.snap[d] = key
             local v = d.Visible
-            if GM.vis[d] == false and v and visibleChain(d) and now - GM.appearLog > 0.05 then
+            if active and GM.vis[d] == false and v and visibleChain(d) and now - GM.appearLog > 0.05 then
                 GM.appearLog = now
-                local ap, as = d.AbsolutePosition, d.AbsoluteSize
-                log(string.format("gui shows: %s [%s %.0fx%.0f @%.0f,%.0f]", shortName(d), d.ClassName, as.X, as.Y, ap.X, ap.Y))
+                gmLogNew("gui shows", d)
             end
             GM.vis[d] = v
         end
@@ -992,11 +1037,13 @@ local function gmStep(now)
     if now - GM.lastLog >= 1 then
         GM.lastLog = now
         local parts = {}
-        for d, c in pairs(GM.changes) do
-            if c.n >= 3 and d.Parent and visibleChain(d) then
-                local ap, as = d.AbsolutePosition, d.AbsoluteSize
-                parts[#parts + 1] = string.format("%s[%.0fx%.0f @%.0f,%.0f r%.0f]", shortName(d), as.X, as.Y, ap.X, ap.Y, d.Rotation)
-                if #parts >= 6 then break end
+        if active then
+            for d, c in pairs(GM.changes) do
+                if c.n >= 3 and d.Parent and visibleChain(d) then
+                    local ap, as = d.AbsolutePosition, d.AbsoluteSize
+                    parts[#parts + 1] = string.format("%s[%.0fx%.0f @%.0f,%.0f]", shortName(d), as.X, as.Y, ap.X, ap.Y)
+                    if #parts >= 6 then break end
+                end
             end
         end
         if #parts > 0 then log("gui moving: " .. table.concat(parts, " | ")) end
@@ -1008,48 +1055,84 @@ local function movingNow()
     for d, c in pairs(GM.changes) do
         if c.n >= 1 and d.Parent and visibleChain(d) then
             local ap, as = d.AbsolutePosition, d.AbsoluteSize
-            parts[#parts + 1] = string.format("%s[%.0fx%.0f @%.0f,%.0f r%.0f]", shortName(d), as.X, as.Y, ap.X, ap.Y, d.Rotation)
+            parts[#parts + 1] = string.format("%s[%.0fx%.0f @%.0f,%.0f]", shortName(d), as.X, as.Y, ap.X, ap.Y)
             if #parts >= 5 then break end
         end
     end
     return #parts > 0 and table.concat(parts, " | ") or "nothing moving"
 end
 
--- ---- timing QTE: a needle sliding across a bar with a green zone (any naming) ----
-local function isGreen(c)
+-- ---- timing bars: a marker moving along a bar with a green zone ----
+-- 2 = named like a zone, 1 = just coloured green, 0 = no
+local function greenness(c)
+    local nm = string.lower(c.Name)
+    if nm:find("green", 1, true) or nm:find("zone", 1, true) or nm:find("target", 1, true)
+        or nm:find("perfect", 1, true) or nm:find("sweet", 1, true) or nm:find("good", 1, true) then return 2 end
+    if nm:find("fill", 1, true) or nm:find("progress", 1, true) then return 0 end
     local col, trans = c.BackgroundColor3, c.BackgroundTransparency
     if (c:IsA("ImageLabel") or c:IsA("ImageButton")) and trans > 0.9 then col, trans = c.ImageColor3, c.ImageTransparency end
-    local nm = string.lower(c.Name)
-    local named = nm:find("green", 1, true) or nm:find("zone", 1, true) or nm:find("target", 1, true)
-        or nm:find("perfect", 1, true) or nm:find("sweet", 1, true) or nm:find("good", 1, true)
-    return named or (col.G > 0.5 and col.R < 0.55 and col.B < 0.55 and trans < 0.9)
+    return (col.G > 0.5 and col.R < 0.55 and col.B < 0.55 and trans < 0.9) and 1 or 0
 end
--- find (needle, zone, axis) among what's moving right now
-local function findQTE()
+local function axisOf(bar)
+    local bs = bar.AbsoluteSize
+    return (bs.X >= bs.Y) and "X" or "Y"
+end
+local function alongFrac(o, bar, axis)
+    local os_, bs = o.AbsoluteSize, bar.AbsoluteSize
+    return axis == "X" and os_.X / math.max(bs.X, 1) or os_.Y / math.max(bs.Y, 1)
+end
+local MARKER_WORDS = { "you", "needle", "marker", "cursor", "arrow", "pointer", "indicator", "player", "slider", "line" }
+-- best marker + zone inside one bar
+local function pickInBar(bar)
+    if not (bar and bar:IsA("GuiObject")) then return nil end
+    local axis = axisOf(bar)
+    local zone, needle, best, zg = nil, nil, -1, 0
+    for _, s in ipairs(bar:GetChildren()) do
+        if s:IsA("GuiObject") and s.Visible then
+            local g = greenness(s)
+            local f = alongFrac(s, bar, axis)
+            if g > zg and f > 0.01 and f < 0.8 then zone, zg = s, g end
+        end
+    end
+    if not zone then return nil end
+    for _, s in ipairs(bar:GetChildren()) do
+        if s ~= zone and s:IsA("GuiObject") and s.Visible then
+            local nm = string.lower(s.Name)
+            local f = alongFrac(s, bar, axis)
+            if f < 0.12 and not nm:find("fill", 1, true) and not nm:find("green", 1, true) then
+                local score = 1 - f
+                for _, w in ipairs(MARKER_WORDS) do
+                    if nm == w or nm:find(w, 1, true) then score = score + 2 break end
+                end
+                if score > best then best, needle = score, s end
+            end
+        end
+    end
+    if not needle then return nil end
+    return needle, zone, bar, axis
+end
+local knownBarAt, knownBar = -10, nil
+local function findQTE(now)
     local q = F.qte
     if q and q.needle.Parent and q.zone.Parent and visibleChain(q.needle) and q.zone.Visible then
         return q.needle, q.zone, q.bar, q.axis
     end
     F.qte = nil
+    -- the ones we know by name first (pole vault run-up bar)
+    if now - knownBarAt > 0.4 then
+        knownBarAt = now
+        knownBar = pg:FindFirstChild("RunUpBar", true) or pg:FindFirstChild("AimBar", true)
+    end
+    local cands = {}
+    if knownBar and knownBar.Parent and visibleChain(knownBar) then cands[#cands + 1] = knownBar end
     for d, c in pairs(GM.changes) do
-        if c.n >= 1 and d.Parent and d.Visible then
-            local nm = string.lower(d.Name)
-            local bar = d.Parent
-            if bar and bar:IsA("GuiObject") and visibleChain(d) then
-                for _, s in ipairs(bar:GetChildren()) do
-                    if s ~= d and s:IsA("GuiObject") and s.Visible and isGreen(s) then
-                        local bs, zs = bar.AbsoluteSize, s.AbsoluteSize
-                        local axis = (bs.X >= bs.Y) and "X" or "Y"
-                        local along = axis == "X" and zs.X / math.max(bs.X, 1) or zs.Y / math.max(bs.Y, 1)
-                        local ns = d.AbsoluteSize
-                        local nAlong = axis == "X" and ns.X / math.max(bs.X, 1) or ns.Y / math.max(bs.Y, 1)
-                        if along > 0.02 and along < 0.8 and nAlong < 0.25 and not nm:find("green", 1, true) then
-                            F.qte = { needle = d, zone = s, bar = bar, axis = axis }
-                            return d, s, bar, axis
-                        end
-                    end
-                end
-            end
+        if c.n >= 1 and d.Parent and d.Visible and d.Parent:IsA("GuiObject") then cands[#cands + 1] = d.Parent end
+    end
+    for _, bar in ipairs(cands) do
+        local needle, zone, b, axis = pickInBar(bar)
+        if needle and visibleChain(needle) then
+            F.qte = { needle = needle, zone = zone, bar = b, axis = axis }
+            return needle, zone, b, axis
         end
     end
     return nil
@@ -1065,13 +1148,28 @@ local function span(o, axis)
     return p.Y, p.Y + s.Y
 end
 
+local function jumpBtn()
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Name == "JumpButton" and visibleChain(d) then return d end
+    end
+    return nil
+end
 local function tapMethod(method)
     if method == "RUN button" then
         local b = findRunButton()
         if b then screenTap(b) return true end
     elseif method == "jump button" then
-        for _, d in ipairs(pg:GetDescendants()) do
-            if d:IsA("GuiButton") and d.Name == "JumpButton" and visibleChain(d) then screenTap(d) return true end
+        local jb = jumpBtn()
+        if jb then
+            local x, y = btnCenter(jb)
+            vtap(4105, x, y, 0.06)
+            return true
+        end
+    elseif method == "jump key" then
+        if VIM then
+            pcall(VIM.SendKeyEvent, VIM, true, Enum.KeyCode.Space, false, game)
+            task.delay(0.06, function() pcall(VIM.SendKeyEvent, VIM, false, Enum.KeyCode.Space, false, game) end)
+            return true
         end
     elseif method == "screen centre" then
         local vp = workspace.CurrentCamera.ViewportSize
@@ -1080,67 +1178,104 @@ local function tapMethod(method)
     end
     return false
 end
+-- which button the prompt is asking for
+local function methodOrder(barKey)
+    local known = F.methodFor[barKey]
+    local pr = string.lower(F.prompt or "")
+    local first = known or ((pr:find("jump", 1, true) or barKey:find("RunUp", 1, true)) and "jump button" or "RUN button")
+    local order = { first }
+    for _, m in ipairs(QTE_METHODS) do
+        if m ~= first then order[#order + 1] = m end
+    end
+    return order
+end
 
--- what the game sends during field events / runs
+-- what the game sends: where the marker really was at that moment (that's what it scored)
 local prevOnSend2 = hooks.onSend
 hooks.onSend = function(nm, ...)
     if nm == "ClickLog" then clickCount = clickCount + 1 end
     if FIELD_SEND[nm] then
         local args = { ... }
         F.lastSend = { nm = nm, kind = tostring(args[1]), t = os.clock() }
-        if curKind == "field" then log("  (on screen right then: " .. movingNow() .. ")") end
+        local pd = F.pending
+        if pd and pd.needle.Parent and os.clock() - pd.t < 0.6 then
+            local x = center(pd.needle, pd.axis)
+            local zl, zr = span(pd.zone, pd.axis)
+            local c = (zl + zr) / 2
+            local off = x - c
+            local v = pd.v ~= 0 and pd.v or 1
+            local errT = off / v                              -- + = we were late, - = early
+            local cal = F.cal[pd.key] or 0
+            F.cal[pd.key] = math.max(-0.15, math.min(0.25, cal + errT * 0.8))
+            F.methodFor[pd.key] = pd.method
+            F.methodIdx[pd.key] = 0
+            F.qteDone = true
+            F.pending = nil
+            log(string.format("TIMING: %s took it | marker %.0f vs green %.0f-%.0f (centre %.0f) -> %+.0f px = %+.3fs %s | score arg %s | timing fix now %+.3fs",
+                nm, x, zl, zr, c, off, errT, math.abs(off) <= (zr - zl) / 2 and "IN the green" or "missed the green",
+                tostring(args[3]), F.cal[pd.key]))
+        elseif curKind == "field" then
+            log("  (on screen right then: " .. movingNow() .. ")")
+        end
     end
     if hooks.onFinish and nm == "FinishReport" then pcall(hooks.onFinish, ...) end
     if prevOnSend2 then prevOnSend2(nm, ...) end
 end
 
 local function qteStep(now)
-    local needle, zone, bar, axis = findQTE()
+    local needle, zone, bar, axis = findQTE(now)
     if not needle then return false end
-    if not F.layoutLogged[bar] then
-        F.layoutLogged[bar] = true
+    local key = shortName(bar) .. "/" .. needle.Name
+    if not F.layoutLogged[key .. curPhase] then
+        F.layoutLogged[key .. curPhase] = true
         local zl, zr = span(zone, axis)
         local bl, br = span(bar, axis)
-        log(string.format("QTE found: needle %s, green %s (%.0f-%.0f of bar %.0f-%.0f, axis %s)", needle.Name, zone.Name, zl, zr, bl, br, axis))
+        log(string.format("timing bar: %s | marker %s, green %s (%.0f-%.0f of %.0f-%.0f) | press with %s | timing fix %+.3fs",
+            shortName(bar), needle.Name, zone.Name, zl, zr, bl, br, methodOrder(key)[1], F.cal[key] or 0))
     end
     local x = center(needle, axis)
     local h = F.hist
     h[#h + 1] = { t = now, x = x }
-    while #h > 2 and now - h[1].t > 0.12 do table.remove(h, 1) end
+    while #h > 2 and now - h[1].t > 0.15 do table.remove(h, 1) end
     local v = (#h >= 2 and h[#h].t > h[1].t) and (h[#h].x - h[1].x) / (h[#h].t - h[1].t) or 0
-    local okP, ping = pcall(function() return LP:GetNetworkPing() end)
-    local lead = 0.04 + 0.5 * ((okP and type(ping) == "number") and ping or 0.05)
-    local px = x + v * lead
-    local zl, zr = span(zone, axis)
-    local bl, br = span(bar, axis)
-    local c, w = (zl + zr) / 2, zr - zl
-    -- a timing needle sweeps the bar fast; slow creep (a filling stamina bar etc.) isn't a QTE
-    if math.abs(v) < (br - bl) * 0.3 then return true end
-    if F.qteTries >= 6 then
-        if not F.qteGaveUp then F.qteGaveUp = true log("QTE: 6 tries, none counted - leaving it to you this attempt") end
-        return false
+    F.markerV = v
+    if F.qteDone or F.pending then return true end
+    if F.qteTries >= 4 then
+        if not F.qteGaveUp then F.qteGaveUp = true log("timing: 4 presses, none counted - leaving it to you this attempt") end
+        return true
     end
-    if math.abs(px - c) < w * 0.3 and now - F.lastQteTap > 0.5 then
-        local method = QTE_METHODS[F.qteMethod]
+    if math.abs(v) < 4 or #h < 3 then return true end              -- not moving yet
+    local zl, zr = span(zone, axis)
+    local c, w = (zl + zr) / 2, zr - zl
+    -- when will the marker be at the middle of the green?
+    local tToC = (c - x) / v
+    local lead = 0.02 + (F.cal[key] or 0)                          -- one frame + what we learned
+    local passing = tToC <= lead and tToC > -(w * 0.4) / math.abs(v)
+    if passing and now - F.lastQteTap > 0.45 then
+        local order = methodOrder(key)
+        local method = order[((F.methodIdx[key] or 0) % #order) + 1]
         F.lastQteTap = now
         F.qteTries = F.qteTries + 1
-        local sentBefore = F.lastSend and F.lastSend.t or -10
+        F.pending = { needle = needle, zone = zone, axis = axis, v = v, t = now, key = key, method = method }
         tapMethod(method)
-        log(string.format("QTE: tapped (%s) needle %.0f moving %.0f px/s, green %.0f-%.0f", method, x, v, zl, zr))
-        task.delay(0.35, function()
-            if F.lastSend and F.lastSend.t > sentBefore then
-                F.qteDone = true
-                log("QTE: counted -> game sent " .. F.lastSend.nm .. "(" .. F.lastSend.kind .. ")")
-            else
-                F.qteMethod = F.qteMethod % #QTE_METHODS + 1
-                log("QTE: " .. method .. " didn't count - next pass tries " .. QTE_METHODS[F.qteMethod])
+        log(string.format("timing: pressed (%s) | marker %.0f moving %.0f px/s | green %.0f-%.0f | aimed %.3fs ahead",
+            method, x, v, zl, zr, lead))
+        local sentBefore = F.lastSend and F.lastSend.t or -10
+        task.delay(0.4, function()
+            if F.pending and F.pending.t == now then
+                F.pending = nil
+                if not (F.lastSend and F.lastSend.t > sentBefore) then
+                    F.methodFor[key] = nil
+                    F.methodIdx[key] = (F.methodIdx[key] or 0) + 1
+                    log("timing: " .. method .. " didn't register - next press tries " .. order[(F.methodIdx[key] % #order) + 1])
+                end
             end
         end)
     end
     return true
 end
 
--- run-up taps, checked: if your taps stop turning into ClickLogs it switches how it taps
+-- run-up: tap RUN while it says RUN FASTER. counts as working if ClickLogs go out OR the marker speeds up
 local function runUpStep(now)
     local mode = RUN_MODES[F.runMode]
     local rate = (mode == "screen 9/s long press") and 9 or cfg.burst
@@ -1163,17 +1298,19 @@ local function runUpStep(now)
         end
         nextPress = nextPress + interval
     end
+    if not F.runStart then
+        F.runStart, F.runBase = now, math.abs(F.markerV)
+    end
     if now - F.runCheckAt > 1 then
         local taps, clicks = F.runTaps, clickCount - F.runClicks
-        if taps >= 8 then
-            if clicks < taps * 0.3 then
-                local old = mode
-                F.runMode = F.runMode % #RUN_MODES + 1
-                log(string.format("run-up: %.0f taps but only %.0f counted (%s) - switching to %s", taps, clicks, old, RUN_MODES[F.runMode]))
-            elseif not F.runOkLogged then
-                F.runOkLogged = true
-                log(string.format("run-up: %s works (%.0f taps, %.0f counted)", mode, taps, clicks))
-            end
+        local mv = math.abs(F.markerV)
+        log(string.format("run-up: %s | %d taps, %d counted | marker %.0f px/s (was %.0f) | ws %.0f",
+            mode, taps, clicks, mv, F.runBase or 0, humWS()))
+        local speeding = F.runBase and F.runBase > 0 and mv > F.runBase * 1.15
+        if taps >= 8 and clicks < taps * 0.3 and not speeding and now - F.runStart > 1.5 and not F.runSwitched then
+            F.runSwitched = true
+            F.runMode = F.runMode % #RUN_MODES + 1
+            log("run-up: taps aren't doing anything - switching to " .. RUN_MODES[F.runMode])
         end
         F.runCheckAt = now
         F.runTaps, F.runClicks = 0, clickCount
@@ -1183,19 +1320,22 @@ end
 local function fieldStep(now, root, spd)
     if curPhase ~= F.phase then
         F.phase = curPhase
-        F.qteDone, F.qteTries, F.jumped, F.hist, F.qte, F.qteGaveUp = false, 0, false, {}, nil, false
-        F.runOkLogged = false
+        F.qteDone, F.qteTries, F.jumped, F.hist, F.qte, F.qteGaveUp, F.pending = false, 0, false, {}, nil, false, nil
+        F.runStart, F.runBase, F.runSwitched = nil, nil, false
     end
     gmStep(now)
+    if not activePhase(curPhase) then return end
     local p = readPrompts(now)
+    if p.text then F.prompt = p.text end
     if p.text and not F.promptSeen[p.text .. curPhase] then
         F.promptSeen[p.text .. curPhase] = true
         log("field prompt: '" .. p.text .. "' (" .. curPhase .. ")")
     end
-    local qte = false
-    if not F.qteDone then qte = qteStep(now) end
-    if p.runFaster and not qte then runUpStep(now) end
-    if p.jumpNow and not F.jumped and cfg.autoJump then
+    local qte = qteStep(now)
+    -- keep the run-up going until the takeoff / throw press has gone in
+    if p.runFaster and not F.qteDone then runUpStep(now) end
+    -- long jump style "JUMP!" with no timing bar on screen
+    if p.jumpNow and not qte and not F.jumped and cfg.autoJump then
         F.jumped = true
         local sentBefore = F.lastSend and F.lastSend.t or -10
         tapMethod("jump button")
@@ -1217,16 +1357,8 @@ hooks.onUserInput = function(label)
     end
 end
 
-local NOT_RACE = { "result", "ceremony", "intermission", "lobby", "vote", "voting", "break", "podium", "award",
-    "waiting", "loading", "next" }
 local function isRacePhase(ph)
-    if curKind ~= "run" then return false end
-    local p = string.lower(ph or "")
-    if p == "" or p == "?" then return true end
-    for _, w in ipairs(NOT_RACE) do
-        if p:find(w, 1, true) then return false end
-    end
-    return true
+    return curKind == "run" and activePhase(ph)
 end
 
 local function stepAuto(now, root, spd)
