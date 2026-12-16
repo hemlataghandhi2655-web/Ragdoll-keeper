@@ -1,4 +1,17 @@
 -- Ragdoll Track n Field | Auto Run v4  (Delta, mobile) - sprints done the Realistic Athletics way
+-- v10 (your long jump + 200m log): 200m 21.876 with a collapse at 0% stamina (2s on the floor,
+--   then a whole new acceleration).
+--   * taps: acceleration was the same at 9 taps/s as at 16 (ws 18 -> 62 in ~5s both times), and
+--     stamina drained 12%/s at 16 taps vs 5%/s at 9 at the same speed. so the taps were burning
+--     stamina for nothing: races now go 10 taps/s, and at top speed it steps down to the fewest
+--     taps that hold it (floor 4). under 12% stamina it drops to 3/s until you're back over 30%
+--   * that also means the slow acceleration is just the race, not an autoclicker penalty
+--   * start check: aimed at GOOD by mistake (got GOOD). the bar has GODLY / PERFECT / GREAT / GOOD /
+--     SHAKY zones - now aims at the best one, and lets go on the frame that lands closest
+--   * long jump: the JUMP! label is a sign in the world that shows ~30 studs early; v9 jumped right
+--     then -> FOUL. now it finds the sign's spot and jumps when you reach it, learns from FOUL / the
+--     distance (shown on the top clock). if it can't place the sign it leaves the jump to you
+--   * fps chip (60/120/240) for finer timing if your phone can run it
 -- v9 (your javelin + 400m log): found the start boost. it's a skill check - StartCheck.Canvas
 --   .SkillBar: hold jump, the Fill charges, let go at the right fill -> StartCheck("GREAT"). you
 --   got GREAT letting go at 0.93. v8's long hold started before the bar was live, so it never counted.
@@ -86,7 +99,7 @@
 -- (still: every press sends ClickLog to the server and the game has an anti-cheat. Nothing here
 --  hides from it; auto turns itself off if the server sends an anti-cheat message)
 
-local VERSION = "v9"
+local VERSION = "v10"
 
 local function showStartError(msg)
     msg = tostring(msg)
@@ -627,7 +640,8 @@ end
 -- rate = RUN presses per second. "smart": sprint off the gun, then hold the top speed with as few
 -- presses as it takes. fixed rates are there to compare.
 local cfg = { adapt = true, rate = 16, startMode = "watch", tapMode = "auto",
-    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = "auto", pace = true }
+    burst = 10, minRate = 4, maxRate = 18, field = true, autoJump = true, boost = "auto", pace = true, fps = 60,
+    fieldBurst = 16 }
 local R = { state = "idle", startT = 0, slowSince = nil, topSpeed = 0, goTextAt = -10, doneAt = 0,
     fieldNoted = nil, goAt = nil, firstPressAt = nil, capAt = nil, presses = 0,
     phase = nil, inHeat = false, syncAt = -10, syncStartAt = -10, tipAt = -10, tipLabel = nil, autoOnAt = -10 }
@@ -971,7 +985,7 @@ goNow = function(how, force)
         return
     end
     releaseBoost("GO")
-    R.easing = false
+    R.saving = false
     R.state = "running"
     R.startT = now
     R.goAt = now
@@ -1014,7 +1028,8 @@ activePhaseRef = activePhase
 local F = { phase = nil, qteDone = false, qteTries = 0, lastQteTap = -10, jumped = false,
     lastSend = nil, layoutLogged = {}, hist = {}, promptSeen = {}, runTaps = 0, runClicks = 0,
     runMode = 1, runCheckAt = 0, qte = nil, qteGaveUp = false, prompt = "", pending = nil,
-    cal = {}, methodFor = {}, methodIdx = {}, doneBars = {}, thrown = false, runLog = 0, runStart = nil, runBase = nil, markerV = 0 }
+    cal = {}, methodFor = {}, methodIdx = {}, doneBars = {}, thrown = false, runLog = 0, hudSeen = {}, runStart = nil, runBase = nil, markerV = 0 }
+local LJ = { aim = 0.5, minAim = nil, best = nil, pending = nil }    -- long jump: aim = studs before the sign
 local QTE_METHODS = { "RUN button", "jump button", "jump key", "screen centre" }
 local RUN_MODES = { "screen 16/s", "direct", "screen 9/s long press" }
 local clickCount = 0
@@ -1052,6 +1067,14 @@ local function readPrompts(now)
                 p.jumpNow = p.jumpNow or jn
                 p.pressJump = p.pressJump or pj
                 p.text = d.Text
+                if jn then p.jumpLabel = d end
+            end
+            -- the field HUD's instruction line, whatever it says
+            local par = d.Parent
+            if par and par.Name == "Canvas" and par.Parent and par.Parent.Name:find("HUD", 1, true)
+                and F.hudSeen[d] ~= d.Text and visibleChain(d) then
+                F.hudSeen[d] = d.Text
+                log("hud: '" .. d.Text:gsub("\n", " ") .. "' (" .. par.Parent.Name .. ")")
             end
         end
     end
@@ -1321,6 +1344,17 @@ hooks.onSend = function(nm, ...)
         elseif curKind == "field" then
             log("  (on screen right then: " .. movingNow() .. ")")
         end
+        if nm == "LongJumpInput" then
+            local _, _, root = charParts()
+            local pd = LJ.pending
+            if root then
+                local extra = ""
+                if pd then
+                    extra = string.format(" | %.2f studs before the sign", (pd.sign - root.Position):Dot(pd.dir))
+                end
+                log(string.format("  long jump sent at you=(%.1f, %.1f, %.1f)%s", root.Position.X, root.Position.Y, root.Position.Z, extra))
+            end
+        end
     end
     if hooks.onFinish and nm == "FinishReport" then pcall(hooks.onFinish, ...) end
     if prevOnSend2 then prevOnSend2(nm, ...) end
@@ -1382,7 +1416,7 @@ end
 -- run-up: tap RUN while it says RUN FASTER. counts as working if ClickLogs go out OR the marker speeds up
 local function runUpStep(now)
     local mode = RUN_MODES[F.runMode]
-    local rate = (mode == "screen 9/s long press") and 9 or cfg.burst
+    local rate = (mode == "screen 9/s long press") and 9 or cfg.fieldBurst
     local interval = 1 / rate
     if nextPress < now - interval then nextPress = now end
     local guard = 0
@@ -1421,11 +1455,118 @@ local function runUpStep(now)
     end
 end
 
+-- long jump (your v9 log): the "JUMP!" label is a sign in the world that shows up ~30 studs out.
+-- v9 jumped the moment it appeared -> took off way short of the board -> FOUL. now it finds where
+-- the sign actually is and jumps when you reach it, then learns from the result.
+local ljStep
+do
+local function worldPosOf(gui)
+    local lc = gui:FindFirstAncestorWhichIsA("LayerCollector")
+    local ad = nil
+    if lc and (lc:IsA("BillboardGui") or lc:IsA("SurfaceGui")) then ad = lc.Adornee or lc.Parent end
+    if typeof(ad) ~= "Instance" then return nil end
+    if ad:IsA("BasePart") then return ad.Position end
+    if ad:IsA("Attachment") then return ad.WorldPosition end
+    if ad:IsA("Model") then
+        local ok, cf = pcall(ad.GetPivot, ad)
+        if ok then return cf.Position end
+    end
+    return nil
+end
+local signCache, signAt = {}, -10
+local function jumpSigns(now, label)
+    if now - signAt > 3 then
+        signAt = now
+        signCache = {}
+        local fs = workspace:FindFirstChild("FieldSigns")
+        if fs then
+            for _, d in ipairs(fs:GetDescendants()) do
+                if d:IsA("TextLabel") and string.lower(d.Text):find("jump", 1, true) then
+                    local pos = worldPosOf(d)
+                    if pos then signCache[#signCache + 1] = pos end
+                elseif d:IsA("BasePart") and string.lower(d.Name):find("jump", 1, true) then
+                    signCache[#signCache + 1] = d.Position
+                end
+            end
+        end
+    end
+    local out = { table.unpack(signCache) }
+    if label then
+        local pos = worldPosOf(label)
+        if pos then table.insert(out, 1, pos) end
+    end
+    return out
+end
+ljStep = function(now, root, p)
+    if F.jumped or F.thrown or not cfg.autoJump then return end
+    local vel = root.AssemblyLinearVelocity
+    local hv = Vector3.new(vel.X, 0, vel.Z)
+    local spd = hv.Magnitude
+    if spd < 8 then return end
+    local dir = hv.Unit
+    local best, bestAhead, bestLat = nil, math.huge, 0
+    for _, pos in ipairs(jumpSigns(now, p.jumpLabel)) do
+        local rel = pos - root.Position
+        local ahead = rel:Dot(dir)
+        local side = rel - dir * ahead
+        local lat = Vector3.new(side.X, 0, side.Z).Magnitude
+        if ahead > -3 and lat < 25 and ahead < bestAhead then best, bestAhead, bestLat = pos, ahead, lat end
+    end
+    if not best then
+        if p.jumpNow and not F.ljNoSign then
+            F.ljNoSign = true
+            log("long jump: JUMP! is up but i can't place the sign in the world - not jumping blind (that's what fouled). your jump")
+        end
+        return
+    end
+    if not F.ljSignLogged then
+        F.ljSignLogged = true
+        log(string.format("long jump: JUMP sign %.1f studs ahead (%.1f to the side), you at %.0f studs/s | jumping %.1f before it",
+            bestAhead, bestLat, spd, LJ.aim))
+    end
+    if bestAhead - spd * 0.03 <= LJ.aim then
+        F.jumped = true
+        LJ.pending = { aim = LJ.aim, ahead = bestAhead, sign = best, dir = dir, t = now }
+        tapMethod("jump button")
+        log(string.format("long jump: JUMP - %.2f studs before the sign at %.0f studs/s (aim %.1f)", bestAhead, spd, LJ.aim))
+        -- the result shows on the top clock: "FOUL" or "6.01 M"
+        local lbl = clockLabel
+        if lbl then
+            local before = lbl.Text
+            local c
+            c = lbl:GetPropertyChangedSignal("Text"):Connect(function()
+                local t = lbl.Text
+                if t == before then return end
+                local dist = tonumber(t:match("([%d%.]+)%s*[Mm]"))
+                local foul = string.lower(t):find("foul", 1, true) ~= nil
+                if not (dist or foul) then return end
+                c:Disconnect()
+                local pd = LJ.pending
+                LJ.pending = nil
+                if foul then
+                    LJ.minAim = math.max(LJ.minAim or -math.huge, (pd and pd.aim or LJ.aim) + 0.5)
+                    LJ.aim = (pd and pd.aim or LJ.aim) + 1.5
+                    log(string.format("long jump result: FOUL -> next time jump %.1f studs before the sign", LJ.aim))
+                else
+                    if not LJ.best or dist > LJ.best then LJ.best = dist end
+                    local nxt = (pd and pd.aim or LJ.aim) - 0.5
+                    if LJ.minAim then nxt = math.max(nxt, LJ.minAim) end
+                    LJ.aim = nxt
+                    log(string.format("long jump result: %.2f m (best %.2f) -> next time %.1f studs before the sign", dist, LJ.best, LJ.aim))
+                end
+            end)
+            conns[#conns + 1] = c
+            task.delay(25, function() pcall(function() c:Disconnect() end) end)
+        end
+    end
+end
+end
+
 local function fieldStep(now, root, spd)
     if curPhase ~= F.phase then
         F.phase = curPhase
         F.qteDone, F.qteTries, F.jumped, F.hist, F.qte, F.qteGaveUp, F.pending = false, 0, false, {}, nil, false, nil
-        F.doneBars, F.thrown = {}, false
+        F.doneBars, F.thrown, F.ljSignLogged, F.ljNoSign = {}, false, false, false
         F.runStart, F.runBase, F.runSwitched = nil, nil, false
     end
     gmStep(now)
@@ -1439,20 +1580,8 @@ local function fieldStep(now, root, spd)
     local qte = qteStep(now)
     -- keep the run-up going until the takeoff / throw press has gone in
     if p.runFaster and not F.thrown and not F.pending then runUpStep(now) end
-    -- long jump style "JUMP!" with no timing bar on screen
-    if p.jumpNow and not qte and not F.jumped and cfg.autoJump then
-        F.jumped = true
-        local sentBefore = F.lastSend and F.lastSend.t or -10
-        tapMethod("jump button")
-        log("jump: JUMP! on screen -> tapped the jump button")
-        task.delay(0.4, function()
-            if F.lastSend and F.lastSend.t > sentBefore then
-                log("jump: game sent " .. F.lastSend.nm .. "(" .. F.lastSend.kind .. ")")
-            else
-                log("jump: nothing sent within 0.4s - the jump may be a different button")
-            end
-        end)
-    end
+    -- long jump: jump at the JUMP sign, not when its label first shows up
+    if not qte and string.lower(curEvent):find("long", 1, true) and root then ljStep(now, root, p) end
 end
 
 local scStep, staminaFrac        -- (start check + stamina live in their own block)
@@ -1463,8 +1592,9 @@ do
 -- you let go at fill 0.93 = GREAT. a press made before the bar is live does nothing (that's why the
 -- old 16s hold never counted), so it presses, checks the fill actually starts charging, and if not
 -- lets go and presses again a bit later.
-local GRADE_RANK = { PERFECT = 6, EXCELLENT = 5, GREAT = 4, GOOD = 3, OK = 2, OKAY = 2, EARLY = 1, LATE = 1,
-    SLOW = 1, BAD = 0, MISS = 0, FAIL = 0 }
+local GRADE_RANK = { GODLY = 7, PERFECT = 6, EXCELLENT = 5, GREAT = 4, GOOD = 3, OK = 2, OKAY = 2, EARLY = 1,
+    LATE = 1, SLOW = 1, SHAKY = 1, BAD = 0, MISS = 0, FAIL = 0 }
+local ZONE_PRIO = { GODLY = 1, PERFECT = 2, EXCELLENT = 3, GREAT = 4, GOOD = 5 }
 local SC = { phase = nil, sent = false, tries = 0, lastTry = -10, pressAt = 0, startFrac = 0, hist = {},
     charging = false, released = false, layoutLogged = false,
     targets = { 0.93, 0.97, 0.99, 0.90, 0.86 }, ti = 1, results = {}, lock = nil, cal = 0 }
@@ -1525,7 +1655,14 @@ scStep = function(now)
                 local col = c.BackgroundColor3
                 parts[#parts + 1] = string.format("%s(%.2f wide, rgb %d,%d,%d)", c.Name, f,
                     col.R * 255, col.G * 255, col.B * 255)
-                if c ~= fill and c.Name ~= "Needle" and greenness(c) > 0 and f > 0.01 and f < 0.6 then SC.zone = c end
+                local pr = ZONE_PRIO[string.upper(c.Name)]
+                if pr and (not SC.zone or pr < ZONE_PRIO[string.upper(SC.zone.Name)]) then SC.zone = c end
+                if pr then
+                    local zl, zr = span(c, axis)
+                    local bl, br = span(bar, axis)
+                    local w = math.max(br - bl, 1)
+                    parts[#parts] = parts[#parts] .. string.format(" [%.3f-%.3f]", (zl - bl) / w, (zr - bl) / w)
+                end
             end
         end
         log("start check bar: " .. table.concat(parts, " | ") ..
@@ -1559,7 +1696,10 @@ scStep = function(now)
     -- charging: let go so the fill stops right on the target
     local target = scTarget(bar)
     local lead = 0.02 + SC.cal
-    local hitting = (v > 0.05 and frac + v * lead >= target) or (v < -0.05 and frac + v * lead <= target and frac < target + 0.15)
+    -- the fill moves ~0.06 a frame and GODLY is 0.02 wide: let go on whichever frame lands closest
+    local step = (#h >= 2) and math.abs(v) * (h[#h].t - h[#h - 1].t) or 0
+    local hitting = (v > 0.05 and frac + v * lead >= target - step * 0.5)
+        or (v < -0.05 and frac + v * lead <= target + step * 0.5 and frac < target + 0.15)
     local full = frac >= 0.995 and math.abs(v) < 0.05
     if hitting or full then
         SC.released = true
@@ -1592,7 +1732,7 @@ hooks.onSend = function(nm, ...)
                 local key = string.format("%.2f", tgt)
                 SC.results[key] = grade
                 local r = gradeRank(grade)
-                if r >= 6 then
+                if r >= 7 then
                     SC.lock = tgt
                 elseif not SC.lock then
                     -- best so far?
@@ -1741,8 +1881,20 @@ local function stepAuto(now, root, spd)
         return
     end
     if R.state == "running" then
+        -- stamina guard: every tap costs stamina, and at 0% you collapse (2s on the floor + a whole
+        -- new acceleration). under 12% it drops to 3 taps/s until you're back over 30%
+        local st = cfg.pace and staminaFrac(now) or nil
+        if st then
+            if not R.saving and st < 0.12 then
+                R.saving = true
+                log(string.format("pace: stamina %.0f%% - down to 3 taps/s so you don't collapse", st * 100))
+            elseif R.saving and st > 0.30 then
+                R.saving = false
+                log(string.format("pace: stamina back to %.0f%%", st * 100))
+            end
+        end
         -- presses at the current rate
-        local interval = 1 / clamp(cfg.rate, 2, 30)
+        local interval = 1 / clamp(R.saving and 3 or cfg.rate, 2, 30)
         if nextPress < now - interval then nextPress = now end
         local guard = 0
         while now >= nextPress and guard < 3 do
@@ -1765,23 +1917,9 @@ local function stepAuto(now, root, spd)
                 end
             elseif ws < AR.cap - 1.5 then
                 cfg.rate = math.min(cfg.maxRate, cfg.rate + 1)
-            elseif ws >= AR.cap - 0.3 then
+            elseif ws >= AR.cap - 0.5 then
                 cfg.rate = math.max(cfg.minRate, cfg.rate - 0.25)
             end
-        end
-        -- pace: nearly out of stamina -> ease the taps instead of crashing to half speed
-        if cfg.pace then
-            local st = staminaFrac(now)
-            if st then
-                if not R.easing and st < 0.15 then
-                    R.easing = true
-                    log(string.format("pace: stamina %.0f%% - easing to %.0f taps/s so it doesn't crash", st * 100, cfg.minRate))
-                elseif R.easing and st > 0.4 then
-                    R.easing = false
-                    log(string.format("pace: stamina back to %.0f%% - full again", st * 100))
-                end
-            end
-            if R.easing then cfg.rate = cfg.minRate end
         end
         -- ends on your finish (FinishReport) or the phase changing. getting knocked over doesn't end it
         if now - R.startT > 240 then endRace("4 min safety stop") end
@@ -2029,11 +2167,18 @@ mkBtn(1, 4, "boost: auto", function(b)
     b.Text = "boost: " .. cfg.boost
     log("start check " .. (cfg.boost == "auto" and "auto (charges the start bar and lets go on target)" or "off - yours"))
 end)
+mkBtn(3, 4, "fps: 60", function(b)
+    cfg.fps = (cfg.fps == 60 and 120) or (cfg.fps == 120 and 240) or 60
+    local ok = setfpscap and pcall(setfpscap, cfg.fps)
+    b.Text = "fps: " .. cfg.fps
+    log("fps cap " .. cfg.fps .. (ok and "" or " (your executor has no setfpscap)") ..
+        " - more frames = finer timing on the start bar and timing bars, if your phone can draw them")
+end)
 mkBtn(2, 4, "pace: on", function(b)
     cfg.pace = not cfg.pace
-    if not cfg.pace then R.easing = false end
+    if not cfg.pace then R.saving = false end
     b.Text = "pace: " .. (cfg.pace and "on" or "off")
-    log("pace " .. (cfg.pace and "on (eases taps when stamina is nearly gone)" or "off (flat out, stamina or not)"))
+    log("pace " .. (cfg.pace and "on (3 taps/s under 12% stamina so you don't collapse)" or "off"))
 end)
 
 local minimized = false
@@ -2060,39 +2205,4 @@ connect(RunService.Heartbeat, function()
         stateTxt = ({ idle = "auto: between races", waiting = "auto: waiting for the start",
             running = "auto: RUNNING", done = "auto: finished", out = "auto: not your heat" })[R.state] or R.state
         if R.state == "waiting" then
-            stateTxt = R.boostHeld and "auto: in the blocks, holding jump" or (R.inHeat and "auto: in the blocks" or "auto: waiting for the gun")
-        end
-    end
-    statusLbl.Text = string.format("%s\nevent: %s %s (%s)\nspeed %.1f | %.1f/s | press: %s",
-        stateTxt, curEvent, curPhase ~= "" and ("/ " .. curPhase) or "", curKind, spd, cfg.rate,
-        (cfg.tapMode == "screen" or direct.state == "no") and "screen" or (direct.state == "works" and "direct" or "testing"))
-    autoBtn.Text = auto and "auto: ON" or "auto: off"
-    autoBtn.BackgroundColor3 = auto and Color3.fromRGB(40, 120, 70) or Color3.fromRGB(45, 50, 65)
-    if cfg.adapt then rateBtn.Text = "rate: smart" end
-end)
-
-unload = function()
-    if not alive then return end
-    pcall(releaseBoost, "unload")
-    alive = false
-    auto = false
-    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-    pcall(function() gui:Destroy() end)
-    G.RTnFRun = nil
-end
-G.RTnFRun = { unload = unload }
-
-log(string.format("loaded Auto Run %s | place %s | touch=%s | remote counter=%s", VERSION, tostring(game.PlaceId),
-    tostring(touchDevice), tostring(hooked)))
-task.delay(1, function()
-    if alive then
-        pcall(recon)
-        pcall(scanMeters)
-        log("meters tracked: " .. nMeters)
-    end
-end)
-
-end, function(e)
-    return tostring(e) .. "\n" .. tostring(debug.traceback())
-end)
-if not startOk then showStartError(startErr) end
+            stateTxt = R.boostHeld and "auto: in the bl
