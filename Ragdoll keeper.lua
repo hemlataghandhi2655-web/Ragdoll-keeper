@@ -1,4 +1,4 @@
--- Ragdoll Soccer | Auto Goalkeeper v21  (Delta, mobile)
+-- Ragdoll Soccer | Auto Goalkeeper v22  (Delta, mobile)
 -- Full source. Run it with the loader (RagdollKeeper_loader.lua) so its size never matters:
 --   put this file in Delta's workspace folder (where RagdollGK_log.txt gets saved) and run the loader.
 -- Walks / sprints / dives your keeper through normal inputs only. No teleports, nothing written to the ball.
@@ -19,6 +19,16 @@
 --     Every shot logs where he was facing vs where the ball went, so the next log shows if it works
 --   * comes further off the line (up to 12) when the ball is 20-50 studs out: the same body
 --     covers more of the shooter's angle
+-- v22 (from your log - no goals, all 3 dives went the right way, but your keeper was FROZEN
+--   for most of the match): it kept telling you to move (sprint on) and you moved ~0.1 stud/s,
+--   once for a full minute, and on shot #5 you were still stuck 15 studs wide. Every time it let
+--   go of sprint you moved straight away. On a phone "sprint" means it holds a virtual finger on
+--   the game's sprint button, and this game's controls freeze while that finger is down.
+--   * sprint is OFF by default on phones now (chip still there to try it)
+--   * a stuck detector: told to move but moved under 1 stud in 0.8s -> lets go of sprint (and
+--     bans it for 15s; turns it off for good after 2 freezes), lifts every virtual finger it
+--     might have left down, and logs a STUCK line with what the controller says, so if it's
+--     something else the next log shows what
 -- v21 (from your log - the goal was a WRONG-WAY dive, 8.9 studs away from the ball):
 --   * it picked Q/E from the way your body faced. Your body faced the ball, which was off to the
 --     side, so left/right came out backwards. Every dive in your logs fits Q/E being left/right
@@ -55,6 +65,8 @@
 --     studs off in depth), no dive under 0.08s (useless, you were still lying from it when the
 --     next shot came), and 2s between dives
 
+local VERSION = "v22"   -- shown on the panel title, in the log and in the error box
+
 local function showStartError(msg)
     msg = tostring(msg)
     pcall(warn, "[Auto Keeper] " .. msg)
@@ -75,7 +87,7 @@ local function showStartError(msg)
         t.TextYAlignment = Enum.TextYAlignment.Top
         t.Font = Enum.Font.Code
         t.TextSize = 11
-        t.Text = "Auto Keeper didn't start. The error is copied, send it:\n\n" .. msg:sub(1, 700) .. "\n\n(tap to close)"
+        t.Text = "Auto Keeper " .. VERSION .. " didn't start. The error is copied, send it:\n\n" .. msg:sub(1, 700) .. "\n\n(tap to close)"
         t.Parent = sg
         t.MouseButton1Click:Connect(function() sg:Destroy() end)
         local okH, hui = pcall(function() return gethui and gethui() end)
@@ -120,7 +132,9 @@ local cfg = {
     diveSpeed   = 28,      -- studs/s a dive covers (your logs: ~12 studs in 0.4s): dive no earlier than needed
     manualHold  = 0.6,     -- seconds the keeper waits after you let go of the stick
     diveWindow  = 0.9,     -- dive as soon as a shot is out of walking range, up to this far out
-    sprint      = true,    -- hold sprint while it has ground to make up
+    -- hold sprint while it has ground to make up. OFF on phones: holding a virtual finger on the
+    -- sprint button froze your keeper in v21 (you can still switch it on with the chip)
+    sprint      = not game:GetService("UserInputService").TouchEnabled,
     sprintKey   = "LeftShift",
     walk        = "move",  -- "move" / "moveto" / "keys"
     autoGoal    = true,    -- find your goal by itself when you become keeper
@@ -468,6 +482,22 @@ local lastVirtual = { t = -10, x = 0, y = 0 }
 local function markVirtual(x, y)
     lastVirtual.t, lastVirtual.x, lastVirtual.y = os.clock(), x, y
 end
+-- where each of its virtual fingers last went down, so they can all be lifted if one got stuck
+local vFingers = {}
+local function vTouch(id, state, x, y)
+    if state == 0 then vFingers[id] = { x, y } elseif state == 2 then vFingers[id] = nil end
+    pcall(VIM.SendTouchEvent, VIM, id, state, x, y)
+end
+local function releaseVirtualTouches()
+    if not VIM then return 0 end
+    local n = 0
+    for id, pos in pairs(vFingers) do
+        pcall(VIM.SendTouchEvent, VIM, id, 2, pos[1], pos[2])
+        vFingers[id] = nil
+        n = n + 1
+    end
+    return n
+end
 
 local function tapButton(btn)
     if not (VIM and btn and btn.Parent) then return false end
@@ -475,8 +505,8 @@ local function tapButton(btn)
     local inset = game:GetService("GuiService"):GetGuiInset()
     local x, y = p.X + sz.X / 2, p.Y + sz.Y / 2 + inset.Y
     markVirtual(x, y)
-    pcall(VIM.SendTouchEvent, VIM, 4100, 0, x, y)
-    task.delay(0.08, function() pcall(VIM.SendTouchEvent, VIM, 4100, 2, x, y) end)
+    vTouch(4100, 0, x, y)
+    task.delay(0.08, function() vTouch(4100, 2, x, y) end)
     return true
 end
 
@@ -490,8 +520,8 @@ local function restoreTouch()
     local inset = game:GetService("GuiService"):GetGuiInset()
     local x, y = p.X + 10, p.Y + 11 + inset.Y
     markVirtual(x, y)
-    pcall(VIM.SendTouchEvent, VIM, 4300, 0, x, y)
-    task.delay(0.03, function() pcall(VIM.SendTouchEvent, VIM, 4300, 2, x, y) end)
+    vTouch(4300, 0, x, y)
+    task.delay(0.03, function() vTouch(4300, 2, x, y) end)
 end
 
 local function pressKey(name)
@@ -754,7 +784,7 @@ function setSprint(on)
         local p, sz = sprintBtn.AbsolutePosition, sprintBtn.AbsoluteSize
         local inset = game:GetService("GuiService"):GetGuiInset()
         if on then markVirtual(p.X + sz.X / 2, p.Y + sz.Y / 2 + inset.Y) end
-        pcall(VIM.SendTouchEvent, VIM, 4200, on and 0 or 2, p.X + sz.X / 2, p.Y + sz.Y / 2 + inset.Y)
+        vTouch(4200, on and 0 or 2, p.X + sz.X / 2, p.Y + sz.Y / 2 + inset.Y)
     elseif not touchDevice then
         local kc = Enum.KeyCode[cfg.sprintKey]
         if kc then pcall(VIM.SendKeyEvent, VIM, on, kc, false, game) end
@@ -1289,6 +1319,72 @@ local function checkDown(b, now)
     end
 end
 
+-- told to move but not moving: let go of sprint, lift any virtual finger, log what the controller says
+local function onStuck(b, want, moved)
+    S.stuckCount = (S.stuckCount or 0) + 1
+    S.lastStuck = os.clock()
+    local wasSprint = sprinting
+    local info = {}
+    pcall(function()
+        local cm = b.cm
+        if cm then
+            local md = cm.MovingDirection
+            info[#info + 1] = string.format("movedir=(%.1f,%.1f) base=%.0f", md.X, md.Z, cm.BaseMoveSpeed)
+            local ac = cm.ActiveController
+            if ac then
+                info[#info + 1] = "ctrl=" .. ac.ClassName
+                pcall(function() info[#info + 1] = string.format("speedFactor=%.2f", ac.MoveSpeedFactor) end)
+            end
+        elseif b.hum then
+            info[#info + 1] = string.format("walkspeed=%.0f state=%s", b.hum.WalkSpeed, b.hum:GetState().Name)
+        end
+        info[#info + 1] = "anchored=" .. tostring(b.root.Anchored)
+        info[#info + 1] = string.format("speed=%.1f", flat(b.root.AssemblyLinearVelocity).Magnitude)
+        local movers = {}
+        for _, d in ipairs(b.ch:GetDescendants()) do
+            if d:IsA("LinearVelocity") or d:IsA("BodyVelocity") or d:IsA("AlignPosition") or d:IsA("BodyPosition")
+                or d:IsA("VectorForce") or d:IsA("BodyGyro") or d:IsA("AlignOrientation") then
+                local on = true
+                pcall(function() if d:IsA("Constraint") then on = d.Enabled end end)
+                if on then movers[#movers + 1] = d.ClassName .. ":" .. d.Name end
+            end
+        end
+        info[#info + 1] = "movers=" .. (#movers > 0 and table.concat(movers, ",") or "none")
+    end)
+    local lifted = releaseVirtualTouches()
+    log(string.format("STUCK #%d: told to go %.1f studs, moved %.1f in 0.8s | sprint=%s (btn %s) | lifted %d virtual finger(s) | %s",
+        S.stuckCount, want, moved, tostring(wasSprint), sprintBtn and sprintBtn.Name or "none", lifted, table.concat(info, " ")))
+    if wasSprint then
+        setSprint(false)
+        S.sprintBanUntil = os.clock() + 15
+        S.stuckFromSprint = (S.stuckFromSprint or 0) + 1
+        if S.stuckFromSprint >= 2 and cfg.sprint then
+            cfg.sprint = false
+            log("sprint OFF for good: holding the sprint button froze your keeper twice")
+        end
+    end
+end
+local function checkStuck(b, target)
+    local now = os.clock()
+    local want = flat(target - b.root.Position).Magnitude
+    if want > 2.5 and not S.down and now - S.lastDive > 1.5 then
+        if not S.stuckRef then
+            S.stuckRef = { t = now, p = b.root.Position }
+        elseif now - S.stuckRef.t > 0.8 then
+            local moved = flat(b.root.Position - S.stuckRef.p).Magnitude
+            if moved < 1.0 then
+                onStuck(b, want, moved)
+            elseif S.lastStuck and now - S.lastStuck < 3 and moved > 2 then
+                log(string.format("moving again (%.1f studs in 0.8s, sprint=%s)", moved, tostring(sprinting)))
+                S.lastStuck = nil
+            end
+            S.stuckRef = { t = now, p = b.root.Position }
+        end
+    else
+        S.stuckRef = nil
+    end
+end
+
 local wasGK, lastGKCheck, lastAutoTry, gkSeenAt = false, 0, 0, -math.huge
 local paused = false
 local lastErr, errCount = nil, 0
@@ -1354,7 +1450,9 @@ local function stepKeeper()
         return
     end
     walkToward(b, target)
-    setSprint(cfg.sprint and S.wantSprint and flat(target - b.root.Position).Magnitude > 2)
+    setSprint(cfg.sprint and S.wantSprint and os.clock() > (S.sprintBanUntil or 0)
+        and flat(target - b.root.Position).Magnitude > 2)
+    checkStuck(b, target)
     S.status = "keeping"
     S.lastTarget = target
 end
@@ -1438,7 +1536,7 @@ local title = Instance.new("TextLabel", frame)
 title.Size = UDim2.new(1, 0, 0, 22)
 title.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
 title.BorderSizePixel = 0
-title.Text = "Auto Keeper"
+title.Text = "Auto Keeper " .. VERSION
 title.TextColor3 = Color3.fromRGB(230, 230, 230)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 12
@@ -1651,7 +1749,7 @@ end)
 
 findBall()
 loadControls()
-log("loaded v21, goal " .. (goal and "loaded" or "not set"))
+log("loaded " .. VERSION .. ", goal " .. (goal and "loaded" or "not set"))
 
 end, function(e)
     return tostring(e) .. "\n" .. tostring(debug.traceback())
