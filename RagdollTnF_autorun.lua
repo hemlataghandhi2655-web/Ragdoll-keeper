@@ -1,4 +1,14 @@
 -- Ragdoll Track n Field | Auto Run v4  (Delta, mobile) - sprints done the Realistic Athletics way
+-- v9 (your javelin + 400m log): found the start boost. it's a skill check - StartCheck.Canvas
+--   .SkillBar: hold jump, the Fill charges, let go at the right fill -> StartCheck("GREAT"). you
+--   got GREAT letting go at 0.93. v8's long hold started before the bar was live, so it never counted.
+--   * presses jump in the blocks, checks the bar is charging (re-presses if it's not live yet),
+--     lets go on the target, reads the grade back. aims for a zone on the bar if there is one,
+--     otherwise works up fill levels (0.93, 0.97, 0.99 ...) until it gets PERFECT and keeps that
+--   * javelin: aim press was in the green (+16px late, corrected), but the run-up never got tapped
+--     (the aim press counted as "done"). now it taps the run-up until the throw goes
+--   * 400m: walkspeed crashed 63 -> 31 three times (stamina). stamina shows in the 1s lines, and
+--     "pace" (chip, on) eases to 9 taps/s under 15% stamina until it's back over 40%
 -- v8 (your vault + 100m log): vault PERFECT (0.903, marker 4px past centre, fixed for next time).
 --   100m: 8.276s. the gun was caught on time (your race position started streaming), but the
 --   start was slow: walkspeed 12 -> 29 after 1s and 4.7s to top speed. in the lobby the same
@@ -76,7 +86,7 @@
 -- (still: every press sends ClickLog to the server and the game has an anti-cheat. Nothing here
 --  hides from it; auto turns itself off if the server sends an anti-cheat message)
 
-local VERSION = "v8"
+local VERSION = "v9"
 
 local function showStartError(msg)
     msg = tostring(msg)
@@ -617,7 +627,7 @@ end
 -- rate = RUN presses per second. "smart": sprint off the gun, then hold the top speed with as few
 -- presses as it takes. fixed rates are there to compare.
 local cfg = { adapt = true, rate = 16, startMode = "watch", tapMode = "auto",
-    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = "hold" }
+    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = "auto", pace = true }
 local R = { state = "idle", startT = 0, slowSince = nil, topSpeed = 0, goTextAt = -10, doneAt = 0,
     fieldNoted = nil, goAt = nil, firstPressAt = nil, capAt = nil, presses = 0,
     phase = nil, inHeat = false, syncAt = -10, syncStartAt = -10, tipAt = -10, tipLabel = nil, autoOnAt = -10 }
@@ -960,11 +970,8 @@ goNow = function(how, force)
         log("GO (" .. how .. ") but you're not in this heat (no start blocks for you) - sitting it out")
         return
     end
-    if cfg.boost == "hold" and R.boostHeld then
-        task.delay(0.5, function() releaseBoost("0.5s after GO") end)
-    else
-        releaseBoost("GO")
-    end
+    releaseBoost("GO")
+    R.easing = false
     R.state = "running"
     R.startT = now
     R.goAt = now
@@ -1007,7 +1014,7 @@ activePhaseRef = activePhase
 local F = { phase = nil, qteDone = false, qteTries = 0, lastQteTap = -10, jumped = false,
     lastSend = nil, layoutLogged = {}, hist = {}, promptSeen = {}, runTaps = 0, runClicks = 0,
     runMode = 1, runCheckAt = 0, qte = nil, qteGaveUp = false, prompt = "", pending = nil,
-    cal = {}, methodFor = {}, methodIdx = {}, runLog = 0, runStart = nil, runBase = nil, markerV = 0 }
+    cal = {}, methodFor = {}, methodIdx = {}, doneBars = {}, thrown = false, runLog = 0, runStart = nil, runBase = nil, markerV = 0 }
 local QTE_METHODS = { "RUN button", "jump button", "jump key", "screen centre" }
 local RUN_MODES = { "screen 16/s", "direct", "screen 9/s long press" }
 local clickCount = 0
@@ -1204,9 +1211,11 @@ local function pickInBar(bar)
     return needle, zone, bar, axis
 end
 local knownBarAt, knownBar = -10, nil
+local function barKey(bar, needle) return shortName(bar) .. "/" .. needle.Name end
 local function findQTE(now)
     local q = F.qte
-    if q and q.needle.Parent and q.zone.Parent and visibleChain(q.needle) and q.zone.Visible then
+    if q and q.needle.Parent and q.zone.Parent and visibleChain(q.needle) and q.zone.Visible
+        and not F.doneBars[barKey(q.bar, q.needle)] then
         return q.needle, q.zone, q.bar, q.axis
     end
     F.qte = nil
@@ -1222,7 +1231,7 @@ local function findQTE(now)
     end
     for _, bar in ipairs(cands) do
         local needle, zone, b, axis = pickInBar(bar)
-        if needle and visibleChain(needle) then
+        if needle and visibleChain(needle) and not F.doneBars[barKey(b, needle)] and b.Name ~= "SkillBar" then
             F.qte = { needle = needle, zone = zone, bar = b, axis = axis }
             return needle, zone, b, axis
         end
@@ -1289,6 +1298,8 @@ hooks.onSend = function(nm, ...)
     if FIELD_SEND[nm] then
         local args = { ... }
         F.lastSend = { nm = nm, kind = tostring(args[1]), t = os.clock() }
+        local kind = string.lower(tostring(args[1]))
+        if nm ~= "StartCheck" and kind ~= "aim" then F.thrown = true end   -- takeoff / throw / jump: run-up over
         local pd = F.pending
         if pd and pd.needle.Parent and os.clock() - pd.t < 0.6 then
             local x = center(pd.needle, pd.axis)
@@ -1301,7 +1312,8 @@ hooks.onSend = function(nm, ...)
             F.cal[pd.key] = math.max(-0.15, math.min(0.25, cal + errT * 0.8))
             F.methodFor[pd.key] = pd.method
             F.methodIdx[pd.key] = 0
-            F.qteDone = true
+            F.doneBars[pd.key] = true
+            F.qte = nil
             F.pending = nil
             log(string.format("TIMING: %s took it | marker %.0f vs green %.0f-%.0f (centre %.0f) -> %+.0f px = %+.3fs %s | score arg %s | timing fix now %+.3fs",
                 nm, x, zl, zr, c, off, errT, math.abs(off) <= (zr - zl) / 2 and "IN the green" or "missed the green",
@@ -1317,7 +1329,7 @@ end
 local function qteStep(now)
     local needle, zone, bar, axis = findQTE(now)
     if not needle then return false end
-    local key = shortName(bar) .. "/" .. needle.Name
+    local key = barKey(bar, needle)
     if not F.layoutLogged[key .. curPhase] then
         F.layoutLogged[key .. curPhase] = true
         local zl, zr = span(zone, axis)
@@ -1331,7 +1343,7 @@ local function qteStep(now)
     while #h > 2 and now - h[1].t > 0.15 do table.remove(h, 1) end
     local v = (#h >= 2 and h[#h].t > h[1].t) and (h[#h].x - h[1].x) / (h[#h].t - h[1].t) or 0
     F.markerV = v
-    if F.qteDone or F.pending then return true end
+    if F.doneBars[key] or F.pending then return true end
     if F.qteTries >= 4 then
         if not F.qteGaveUp then F.qteGaveUp = true log("timing: 4 presses, none counted - leaving it to you this attempt") end
         return true
@@ -1413,6 +1425,7 @@ local function fieldStep(now, root, spd)
     if curPhase ~= F.phase then
         F.phase = curPhase
         F.qteDone, F.qteTries, F.jumped, F.hist, F.qte, F.qteGaveUp, F.pending = false, 0, false, {}, nil, false, nil
+        F.doneBars, F.thrown = {}, false
         F.runStart, F.runBase, F.runSwitched = nil, nil, false
     end
     gmStep(now)
@@ -1425,7 +1438,7 @@ local function fieldStep(now, root, spd)
     end
     local qte = qteStep(now)
     -- keep the run-up going until the takeoff / throw press has gone in
-    if p.runFaster and not F.qteDone then runUpStep(now) end
+    if p.runFaster and not F.thrown and not F.pending then runUpStep(now) end
     -- long jump style "JUMP!" with no timing bar on screen
     if p.jumpNow and not qte and not F.jumped and cfg.autoJump then
         F.jumped = true
@@ -1440,6 +1453,200 @@ local function fieldStep(now, root, spd)
             end
         end)
     end
+end
+
+local scStep, staminaFrac        -- (start check + stamina live in their own block)
+do
+-- ===================== start skill check (v9) =====================
+-- from your 400m log: the start boost is StartCheck.Canvas.SkillBar. press jump in the blocks and
+-- HOLD: the Fill charges (~1 bar per second); LET GO at the right fill -> StartCheck("GREAT").
+-- you let go at fill 0.93 = GREAT. a press made before the bar is live does nothing (that's why the
+-- old 16s hold never counted), so it presses, checks the fill actually starts charging, and if not
+-- lets go and presses again a bit later.
+local GRADE_RANK = { PERFECT = 6, EXCELLENT = 5, GREAT = 4, GOOD = 3, OK = 2, OKAY = 2, EARLY = 1, LATE = 1,
+    SLOW = 1, BAD = 0, MISS = 0, FAIL = 0 }
+local SC = { phase = nil, sent = false, tries = 0, lastTry = -10, pressAt = 0, startFrac = 0, hist = {},
+    charging = false, released = false, layoutLogged = false,
+    targets = { 0.93, 0.97, 0.99, 0.90, 0.86 }, ti = 1, results = {}, lock = nil, cal = 0 }
+local function skillBar()
+    local sg = pg:FindFirstChild("StartCheck")
+    local bar = sg and sg:FindFirstChild("SkillBar", true)
+    if bar and bar:IsA("GuiObject") then return bar end
+    return nil
+end
+local function gradeRank(g)
+    g = string.upper(tostring(g or "")):gsub("[^%u]", "")
+    return GRADE_RANK[g] or 1
+end
+local function scTarget(bar)
+    if SC.zone and SC.zone.Parent then
+        local axis = axisOf(bar)
+        local zl, zr = span(SC.zone, axis)
+        local bl, br = span(bar, axis)
+        return ((zl + zr) / 2 - bl) / math.max(br - bl, 1)
+    end
+    return SC.lock or SC.targets[SC.ti]
+end
+local function scPress(now)
+    local jb = jumpButton()
+    if not (jb and VIM) then return end
+    local x, y = btnCenter(jb)
+    markVirtual(x, y)
+    pcall(VIM.SendTouchEvent, VIM, 4120, 0, x, y)
+    R.boostHeld = { x = x, y = y, t = now }
+end
+local function scLetGo()
+    if R.boostHeld and VIM then
+        markVirtual(R.boostHeld.x, R.boostHeld.y)
+        pcall(VIM.SendTouchEvent, VIM, 4120, 2, R.boostHeld.x, R.boostHeld.y)
+    end
+    R.boostHeld = nil
+end
+scStep = function(now)
+    if SC.phase ~= curPhase then
+        SC.phase = curPhase
+        SC.sent, SC.tries, SC.lastTry, SC.hist, SC.charging, SC.released, SC.layoutLogged =
+            false, 0, -10, {}, false, false, false
+        SC.zone = nil
+    end
+    if SC.sent or SC.released then return end
+    if myJump.input then return end                           -- you're doing it yourself
+    local bar = skillBar()
+    if not (bar and visibleChain(bar)) then return end
+    local fill = bar:FindFirstChild("Fill")
+    if not (fill and fill:IsA("GuiObject")) then return end
+    local axis = axisOf(bar)
+    if not SC.layoutLogged then
+        SC.layoutLogged = true
+        local parts = {}
+        for _, c in ipairs(bar:GetChildren()) do
+            if c:IsA("GuiObject") then
+                local f = alongFrac(c, bar, axis)
+                local col = c.BackgroundColor3
+                parts[#parts + 1] = string.format("%s(%.2f wide, rgb %d,%d,%d)", c.Name, f,
+                    col.R * 255, col.G * 255, col.B * 255)
+                if c ~= fill and c.Name ~= "Needle" and greenness(c) > 0 and f > 0.01 and f < 0.6 then SC.zone = c end
+            end
+        end
+        log("start check bar: " .. table.concat(parts, " | ") ..
+            (SC.zone and (" -> aiming at zone " .. SC.zone.Name) or string.format(" -> no zone, aiming at fill %.2f", scTarget(bar))))
+    end
+    local frac = alongFrac(fill, bar, axis)
+    local h = SC.hist
+    h[#h + 1] = { t = now, f = frac }
+    while #h > 2 and now - h[1].t > 0.15 do table.remove(h, 1) end
+    local v = (#h >= 2 and h[#h].t > h[1].t) and (h[#h].f - h[1].f) / (h[#h].t - h[1].t) or 0
+    if not R.boostHeld then
+        if now - SC.lastTry > 1.0 then
+            SC.lastTry = now
+            SC.tries = SC.tries + 1
+            SC.pressAt, SC.startFrac = now, frac
+            scPress(now)
+            if SC.tries == 1 then log(string.format("start check: pressing jump (fill %.2f)", frac)) end
+        end
+        return
+    end
+    if not SC.charging then
+        if math.abs(frac - SC.startFrac) > 0.02 then
+            SC.charging = true
+            log(string.format("start check: charging (fill %.2f, try %d)", frac, SC.tries))
+        elseif now - SC.pressAt > 0.45 then
+            scLetGo()                                         -- bar wasn't live yet: nothing happens
+            if SC.tries % 5 == 0 then log("start check: bar not live yet, still trying (" .. SC.tries .. " presses)") end
+        end
+        return
+    end
+    -- charging: let go so the fill stops right on the target
+    local target = scTarget(bar)
+    local lead = 0.02 + SC.cal
+    local hitting = (v > 0.05 and frac + v * lead >= target) or (v < -0.05 and frac + v * lead <= target and frac < target + 0.15)
+    local full = frac >= 0.995 and math.abs(v) < 0.05
+    if hitting or full then
+        SC.released = true
+        SC.relFrac, SC.relV, SC.relTarget, SC.relAt = frac, v, target, now
+        scLetGo()
+        log(string.format("start check: let go at fill %.3f (moving %.2f/s, target %.3f, aimed %.3fs ahead)%s",
+            frac, v, target, lead, full and " - bar was full" or ""))
+        task.delay(0.6, function()
+            if SC.phase == curPhase and not SC.sent then log("start check: let go but no StartCheck went out") end
+        end)
+    end
+end
+-- the grade comes back in what your game sends: StartCheck("GREAT")
+local prevOnSend3 = hooks.onSend
+hooks.onSend = function(nm, ...)
+    if nm == "StartCheck" then
+        local grade = tostring((...))
+        SC.sent = true
+        local bar = skillBar()
+        local fill = bar and bar:FindFirstChild("Fill")
+        local fracNow = (bar and fill) and alongFrac(fill, bar, axisOf(bar)) or -1
+        local mine = SC.released and os.clock() - (SC.relAt or 0) < 0.6
+        if mine then
+            local tgt = SC.relTarget
+            if SC.relV and math.abs(SC.relV) > 0.05 and fracNow >= 0 then
+                local errT = (fracNow - tgt) / SC.relV                -- + = let go late
+                SC.cal = math.max(-0.1, math.min(0.2, SC.cal + errT * 0.8))
+            end
+            if not SC.zone then
+                local key = string.format("%.2f", tgt)
+                SC.results[key] = grade
+                local r = gradeRank(grade)
+                if r >= 6 then
+                    SC.lock = tgt
+                elseif not SC.lock then
+                    -- best so far?
+                    local bestT, bestR = nil, -1
+                    for k, g in pairs(SC.results) do
+                        if gradeRank(g) > bestR then bestR, bestT = gradeRank(g), tonumber(k) end
+                    end
+                    if SC.ti < #SC.targets then
+                        SC.ti = SC.ti + 1                              -- try the next fill level
+                    elseif bestT then
+                        SC.lock = bestT
+                    end
+                end
+            end
+            log(string.format("START CHECK: %s | fill %.3f when the game took it (target %.3f) | timing fix %+.3fs | next start aims at %.3f",
+                grade, fracNow, tgt or -1, SC.cal, bar and scTarget(bar) or -1))
+        else
+            log(string.format("START CHECK: %s (yours) | fill %.3f", grade, fracNow))
+        end
+    end
+    if prevOnSend3 then prevOnSend3(nm, ...) end
+end
+
+-- ===================== stamina (400m and up) =====================
+-- AthleteHUD.Canvas.Stamina. in your 400m you held top speed ~10s, then walkspeed crashed 63 -> 31
+-- and came back, three times, each one sooner. "pace" eases the taps when it's nearly empty.
+local stamBar, stamFill, stamAt = nil, nil, -10
+staminaFrac = function(now)
+    if now - stamAt > 2 or not (stamBar and stamBar.Parent and stamFill and stamFill.Parent) then
+        stamAt = now
+        stamBar, stamFill = nil, nil
+        local hud = pg:FindFirstChild("AthleteHUD")
+        local s = hud and hud:FindFirstChild("Stamina", true)
+        if s and s:IsA("GuiObject") then
+            local best, bestW = nil, -1
+            for _, c in ipairs(s:GetDescendants()) do
+                if c:IsA("GuiObject") then
+                    local nm = string.lower(c.Name)
+                    local w = (nm:find("fill", 1, true) or nm:find("bar", 1, true) or nm:find("inner", 1, true)) and 2 or 1
+                    if w > bestW then best, bestW = c, w end
+                end
+            end
+            stamBar, stamFill = s, best
+        end
+    end
+    if not (stamBar and stamFill and visibleChain(stamBar)) then return nil end
+    local bs = stamBar.AbsoluteSize.X
+    if bs <= 0 then return nil end
+    return math.clamp(stamFill.AbsoluteSize.X / bs, 0, 1)
+end
+hooks.staminaText = function()
+    local f = staminaFrac(os.clock())
+    return f and string.format(" | stamina %.0f%%", f * 100) or ""
+end
 end
 
 -- every input you make during a field event, with what's moving on screen at that moment
@@ -1513,11 +1720,10 @@ local function stepAuto(now, root, spd)
                 R.inHeat = true
                 log("you're in this heat (" .. curPhase .. ") - in the blocks")
             end
-            if tip and cfg.boost ~= "off" then holdBoost(now) end
         end
-        if R.boostHeld then
-            pcall(checkBoostHold, now)
-            pcall(gmStep, now)                          -- records any start meter while holding
+        if R.inHeat and cfg.boost ~= "off" then
+            local ok, err = pcall(scStep, now)
+            if not ok then log("start check error: " .. tostring(err)) end
         end
         -- the gun is the clock flipping to GO! (handled the instant it happens); these are backups
         if cfg.startMode == "now" then
@@ -1562,6 +1768,20 @@ local function stepAuto(now, root, spd)
             elseif ws >= AR.cap - 0.3 then
                 cfg.rate = math.max(cfg.minRate, cfg.rate - 0.25)
             end
+        end
+        -- pace: nearly out of stamina -> ease the taps instead of crashing to half speed
+        if cfg.pace then
+            local st = staminaFrac(now)
+            if st then
+                if not R.easing and st < 0.15 then
+                    R.easing = true
+                    log(string.format("pace: stamina %.0f%% - easing to %.0f taps/s so it doesn't crash", st * 100, cfg.minRate))
+                elseif R.easing and st > 0.4 then
+                    R.easing = false
+                    log(string.format("pace: stamina back to %.0f%% - full again", st * 100))
+                end
+            end
+            if R.easing then cfg.rate = cfg.minRate end
         end
         -- ends on your finish (FinishReport) or the phase changing. getting knocked over doesn't end it
         if now - R.startT > 240 then endRace("4 min safety stop") end
@@ -1643,7 +1863,8 @@ connect(RunService.Heartbeat, function()
                 #inParts > 0 and table.concat(inParts, " ") or "-",
                 #remParts > 0 and table.concat(remParts, " ") or "-",
                 spd, tonumber(ws) or 0,
-                auto and string.format(" | auto %s %.1f/s", R.state, cfg.rate) or "",
+                (auto and string.format(" | auto %s %.1f/s", R.state, cfg.rate) or "") ..
+                    ((curKind == "run" and hooks.staminaText) and hooks.staminaText() or ""),
                 #mParts > 0 and (" | meters: " .. table.concat(mParts, " ")) or ""))
             for k in pairs(secRemotes) do
                 if remoteArgs[k] and not remoteArgs[k .. "#logged"] then
@@ -1802,12 +2023,17 @@ mkBtn(3, 3, "field: on", function(b)
     b.Text = "field: " .. (cfg.field and "on" or "off")
     log("field assist " .. (cfg.field and "on (aim, run-up, jump)" or "off (field events are all yours, still recorded)"))
 end)
-mkBtn(1, 4, "boost: hold", function(b)
-    cfg.boost = (cfg.boost == "release" and "hold") or (cfg.boost == "hold" and "off") or "release"
+mkBtn(1, 4, "boost: auto", function(b)
+    cfg.boost = cfg.boost == "off" and "auto" or "off"
     if cfg.boost == "off" then releaseBoost("boost off") end
-    b.Text = ({ release = "boost: let go", hold = "boost: hold", off = "boost: off" })[cfg.boost]
-    log("start boost: " .. ({ release = "hold jump in the blocks, let go on GO!",
-        hold = "hold jump in the blocks, keep holding 0.5s past GO!", off = "off" })[cfg.boost])
+    b.Text = "boost: " .. cfg.boost
+    log("start check " .. (cfg.boost == "auto" and "auto (charges the start bar and lets go on target)" or "off - yours"))
+end)
+mkBtn(2, 4, "pace: on", function(b)
+    cfg.pace = not cfg.pace
+    if not cfg.pace then R.easing = false end
+    b.Text = "pace: " .. (cfg.pace and "on" or "off")
+    log("pace " .. (cfg.pace and "on (eases taps when stamina is nearly gone)" or "off (flat out, stamina or not)"))
 end)
 
 local minimized = false
