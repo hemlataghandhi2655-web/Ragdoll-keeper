@@ -1,4 +1,4 @@
--- Ragdoll Soccer | Auto Goalkeeper v20  (Delta, mobile)
+-- Ragdoll Soccer | Auto Goalkeeper v21  (Delta, mobile)
 -- Full source. Run it with the loader (RagdollKeeper_loader.lua) so its size never matters:
 --   put this file in Delta's workspace folder (where RagdollGK_log.txt gets saved) and run the loader.
 -- Walks / sprints / dives your keeper through normal inputs only. No teleports, nothing written to the ball.
@@ -19,6 +19,14 @@
 --     Every shot logs where he was facing vs where the ball went, so the next log shows if it works
 --   * comes further off the line (up to 12) when the ball is 20-50 studs out: the same body
 --     covers more of the shooter's angle
+-- v21 (from your log - the goal was a WRONG-WAY dive, 8.9 studs away from the ball):
+--   * it picked Q/E from the way your body faced. Your body faced the ball, which was off to the
+--     side, so left/right came out backwards. Every dive in your logs fits Q/E being left/right
+--     of the CAMERA instead (this one went exactly opposite, which only the camera explains), so
+--     the side is now worked out from the camera. If the camera looks along the goal line (Q/E
+--     would go in/out of the goal, not across), it runs instead of diving into nowhere
+--   * on a shot it squares your body up to the pitch, so body and camera agree either way
+--   * each dive logs what camera and body said, so the next log confirms which one the game uses
 -- v20 (from your log - 5 shots: 1 saved, 1 goal, 3 wide):
 --   * the goal (#2) was a slow roller that an attacker ran onto and smashed first time. The log
 --     still filed it under the slow shot, so the real one never got its own line. Now a shot that
@@ -907,6 +915,7 @@ local function think()
 
                 local tgtLat = math.clamp(lat, -half - 1, half + 1)
                 local target = gpos + r * tgtLat + n * plane
+                faceDir = n   -- square up to the pitch: dives then go along the goal line
                 local need = flat(target - root.Position).Magnitude
                 local latNeed = math.abs(tgtLat - myLat)          -- dives go sideways: only this counts
                 S.wantSprint = need > 3 or lob
@@ -923,12 +932,27 @@ local function think()
                 local diveT = math.clamp(latNeed / cfg.diveSpeed + 0.06 + 0.5 * (S.lag or 0), 0.2, cfg.diveLead)
                 local timeToDive = canDive and t <= diveT and latNeed > runReach + 1.5 and latNeed > cfg.diveMin
                 local lastChance = canDive and t <= 0.2 and latNeed > 4
-                if cfg.diveKey ~= "none" and (timeToDive or lastChance) and os.clock() - S.lastDive > cfg.diveCooldown then
+                -- Q/E are left/right of the CAMERA (v20's wrong-way dive only fits that); body kept for the log
+                local function sideOf(look)
+                    look = flat(look)
+                    if look.Magnitude < 0.1 then return 0 end
+                    return dirLat:Dot(look.Unit:Cross(Vector3.new(0, 1, 0)))
+                end
+                local cam = workspace.CurrentCamera
+                local sideCam = cam and sideOf(cam.CFrame.LookVector) or 0
+                local sideBody = sideOf(root.CFrame.LookVector)
+                local wantDive = cfg.diveKey ~= "none" and (timeToDive or lastChance) and os.clock() - S.lastDive > cfg.diveCooldown
+                if wantDive and cfg.diveKey == "keys" and math.abs(sideCam) < 0.5 * latNeed then
+                    -- camera looks along the goal line: Q/E would throw you in/out of the goal, not across it
+                    wantDive = false
+                    if os.clock() - (S.lastSkipLog or 0) > 1 then
+                        S.lastSkipLog = os.clock()
+                        log(string.format("no dive: camera looks along the goal line (across %.1f of %.1f) - running instead", math.abs(sideCam), latNeed))
+                    end
+                end
+                if wantDive then
                     S.lastDive = os.clock()
-                    -- left or right of where you're facing (you face the ball)
-                    local f = faceDir or n
-                    local right = f:Cross(Vector3.new(0, 1, 0))
-                    local side = dirLat:Dot(right)
+                    local side = sideCam
                     local sideKey = side >= 0 and "E" or "Q"
                     local kind, keys
                     if ballBottom > reachH * 0.75 then
@@ -957,8 +981,8 @@ local function think()
                         if not how then log("dive wanted but nothing to press"); return end
                         S.dives = S.dives + 1
                         if cur then cur.dove = how end
-                        log(string.format("%s (t=%.2f, %s %.1f studs, could run %.1f, ball %.1f up)", how, t,
-                            side >= 0 and "right" or "left", math.abs(side), runReach, h))
+                        log(string.format("%s (t=%.2f, %s %.1f studs by camera | body says %s %.1f, could run %.1f, ball %.1f up)", how, t,
+                            side >= 0 and "right" or "left", math.abs(side), sideBody >= 0 and "right" or "left", math.abs(sideBody), runReach, h))
                         task.delay(0.4, function()
                             local bb = body()
                             if not bb then return end
@@ -1627,7 +1651,7 @@ end)
 
 findBall()
 loadControls()
-log("loaded v20, goal " .. (goal and "loaded" or "not set"))
+log("loaded v21, goal " .. (goal and "loaded" or "not set"))
 
 end, function(e)
     return tostring(e) .. "\n" .. tostring(debug.traceback())
