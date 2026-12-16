@@ -1,4 +1,16 @@
 -- Ragdoll Track n Field | Auto Run v4  (Delta, mobile) - sprints done the Realistic Athletics way
+-- v8 (your vault + 100m log): vault PERFECT (0.903, marker 4px past centre, fixed for next time).
+--   100m: 8.276s. the gun was caught on time (your race position started streaming), but the
+--   start was slow: walkspeed 12 -> 29 after 1s and 4.7s to top speed. in the lobby the same
+--   taps get you to top speed in 1.6s.
+--   * GUN / START lines on every race, auto on or off: whether jump was held at the gun (by auto
+--     or by you), when you let go, and walkspeed 0.25/0.5/1/2s after. do one start by hand the
+--     way you know works and compare the START lines
+--   * boost default is now "hold" (holding at the gun, lets go 0.5s after). "let go" didn't do it
+--   * checks the jump hold actually reaches your character; if the touch hold doesn't, it holds
+--     Space instead
+--   * top speed = walkspeed stops climbing (v7 waited for a number it never hit, so the smart
+--     rate never eased off in the 100m)
 -- v7 (your pole vault log): the recorder caught the vault bar - VaultHUD RunUpBar, your marker
 --   "You" slides toward a 14px "Green" takeoff zone. v6 found it but skipped it as "too slow to be
 --   a timing needle" (40 px/s) and that also switched off the run-up taps, so it did nothing. Your
@@ -64,7 +76,7 @@
 -- (still: every press sends ClickLog to the server and the game has an anti-cheat. Nothing here
 --  hides from it; auto turns itself off if the server sends an anti-cheat message)
 
-local VERSION = "v7"
+local VERSION = "v8"
 
 local function showStartError(msg)
     msg = tostring(msg)
@@ -251,9 +263,24 @@ local function noteInput(key, src)
     secInputs[src.label] = (secInputs[src.label] or 0) + 1
 end
 
+local myJump = { down = nil, up = nil, input = nil }   -- your own finger on jump (not ours)
+connect(UIS.InputEnded, function(input)
+    if alive and myJump.input == input then
+        myJump.up = os.clock()
+        myJump.input = nil
+        if hooks.onMyJumpUp then pcall(hooks.onMyJumpUp, myJump.up) end
+    end
+end)
 connect(UIS.InputBegan, function(input, gp)
     if not alive then return end
     local ty = input.UserInputType
+    if ty == Enum.UserInputType.Keyboard and input.KeyCode == Enum.KeyCode.Space and os.clock() - lastKeyAt >= 0.15 then
+        myJump.down, myJump.up, myJump.input = os.clock(), nil, input
+    elseif (ty == Enum.UserInputType.Touch or ty == Enum.UserInputType.MouseButton1)
+        and not isOurVirtual(input.Position) then
+        local b = buttonAt(input.Position)
+        if b and b.Name == "JumpButton" then myJump.down, myJump.up, myJump.input = os.clock(), nil, input end
+    end
     if ty == Enum.UserInputType.Keyboard then
         if os.clock() - lastKeyAt < 0.15 then return end -- ours
         local kc = input.KeyCode
@@ -590,7 +617,7 @@ end
 -- rate = RUN presses per second. "smart": sprint off the gun, then hold the top speed with as few
 -- presses as it takes. fixed rates are there to compare.
 local cfg = { adapt = true, rate = 16, startMode = "watch", tapMode = "auto",
-    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = "release" }
+    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = "hold" }
 local R = { state = "idle", startT = 0, slowSince = nil, topSpeed = 0, goTextAt = -10, doneAt = 0,
     fieldNoted = nil, goAt = nil, firstPressAt = nil, capAt = nil, presses = 0,
     phase = nil, inHeat = false, syncAt = -10, syncStartAt = -10, tipAt = -10, tipLabel = nil, autoOnAt = -10 }
@@ -717,7 +744,10 @@ hooks.onSend = function(nm, ...)
     if nm == "ClickLog" then direct.clickLogAt = os.clock() end
     if nm == "NetSyncRelay" then
         local t = os.clock()
-        if t - R.syncAt > 1 then R.syncStartAt = t end   -- a fresh stream = a race just started
+        if t - R.syncAt > 1 then
+            R.syncStartAt = t                              -- a fresh stream = a race just started
+            if hooks.onGun then pcall(hooks.onGun, "your race position started streaming") end
+        end
         R.syncAt = t
     end
     if prevOnSend then prevOnSend(nm, ...) end
@@ -766,6 +796,7 @@ local function readClock(now)
                 if isGoText(t) then
                     R.goTextAt = os.clock()
                     if auto and R.state == "waiting" and goNow then goNow("GO! on the race clock") end
+                    if hooks.onGun then pcall(hooks.onGun, "GO! on the race clock") end
                 end
             end)
             conns[#conns + 1] = clockConn
@@ -816,10 +847,40 @@ local function holdTipVisible()
 end
 releaseBoost = function(why)
     if R.boostHeld and VIM then
-        pcall(VIM.SendTouchEvent, VIM, 4120, 2, R.boostHeld.x, R.boostHeld.y)
+        if R.boostHeld.key then
+            lastKeyAt = os.clock()
+            pcall(VIM.SendKeyEvent, VIM, false, Enum.KeyCode.Space, false, game)
+        else
+            pcall(VIM.SendTouchEvent, VIM, 4120, 2, R.boostHeld.x, R.boostHeld.y)
+        end
         if why then log(string.format("boost: let go of jump (%s) after holding %.2fs", why, os.clock() - R.boostHeld.t)) end
     end
     R.boostHeld = nil
+end
+-- is the jump hold actually reaching your character? (the jump button keeps Humanoid.Jump on while held)
+local function checkBoostHold(now)
+    local bh = R.boostHeld
+    if not bh or bh.checked or now - bh.t < 0.3 then return end
+    if now - (bh.lastCheck or 0) < 0.25 then return end
+    bh.lastCheck = now
+    local _, hum = charParts()
+    local on = hum and hum.Jump
+    bh.checks = (bh.checks or 0) + 1
+    if on then
+        bh.checked = true
+        log("boost: hold registered (your character sees jump held)")
+    elseif bh.checks >= 4 then
+        bh.checked = true
+        if not bh.key then
+            pcall(VIM.SendTouchEvent, VIM, 4120, 2, bh.x, bh.y)
+            lastKeyAt = os.clock()
+            pcall(VIM.SendKeyEvent, VIM, true, Enum.KeyCode.Space, false, game)
+            bh.key = true
+            log("boost: touch hold isn't registering on your character - holding Space instead")
+        else
+            log("boost: neither the touch nor Space hold shows up on your character - can't confirm the hold")
+        end
+    end
 end
 local function holdBoost(now)
     if R.boostHeld or not VIM or now - (R.boostTried or -10) < 1 then return end
@@ -832,6 +893,43 @@ local function holdBoost(now)
     R.boostHeld = { x = x, y = y, t = now }
     log("boost: holding jump in the blocks (" .. (cfg.boost == "hold" and "keeps holding 0.5s past GO" or "lets go on GO") .. ")")
 end
+local activePhaseRef               -- set once the phase helper exists (field section)
+local START = { phase = nil }
+hooks.onGun = function(how)
+    if START.phase == curPhase or not (curKind == "run" and activePhaseRef and activePhaseRef(curPhase)) then return end
+    -- only races you're in: your blocks tip was up, you're holding jump, or your race position streams
+    if not (R.inHeat or myJump.input or R.boostHeld or os.clock() - R.syncAt < 0.5) then return end
+    START.phase = curPhase
+    local g = os.clock()
+    START.gun = g
+    local jumpTxt
+    if R.boostHeld then
+        jumpTxt = string.format("auto holding jump for %.1fs (%s)", g - R.boostHeld.t, tostring(cfg.boost))
+    elseif myJump.input and myJump.down then
+        jumpTxt = string.format("you holding jump since %.2fs before", g - myJump.down)
+    elseif myJump.down and myJump.up and g - myJump.up < 3 then
+        jumpTxt = string.format("you let go %.2fs BEFORE the gun", g - myJump.up)
+    else
+        jumpTxt = "jump not held"
+    end
+    log(string.format("GUN (%s) | %s | ws %.0f | auto %s", how, jumpTxt, humWS(), auto and R.state or "off"))
+    local w = {}
+    for i, dt in ipairs({ 0.25, 0.5, 1, 2 }) do
+        task.delay(dt, function()
+            w[i] = humWS()
+            if i == 4 then
+                log(string.format("START: ws after 0.25s %.0f | 0.5s %.0f | 1s %.0f | 2s %.0f   <- higher = better start",
+                    w[1] or 0, w[2] or 0, w[3] or 0, w[4] or 0))
+            end
+        end)
+    end
+end
+hooks.onMyJumpUp = function(t)
+    if START.gun and t - START.gun < 3 and t - START.gun > -0.05 then
+        log(string.format("you let go of jump %.3fs after the gun", t - START.gun))
+    end
+end
+
 local function endRace(why)
     if R.state ~= "running" then return end
     R.state = "done"
@@ -880,15 +978,8 @@ goNow = function(how, force)
     press(now)                     -- first press this very frame
     nextPress = now + 1 / clamp(cfg.rate, 2, 30)
     log("GO: " .. how)
-    -- how good the start was: walkspeed 0.5s / 1s after the gun (compare boost styles with this)
-    local w0 = humWS()
-    task.delay(0.5, function()
-        local w1 = humWS()
-        task.delay(0.5, function()
-            log(string.format("start: ws %.0f at the gun -> %.0f after 0.5s -> %.0f after 1s (boost %s)", w0, w1, humWS(),
-                tostring(cfg.boost)))
-        end)
-    end)
+    R.wsPeak, R.wsPeakAt = humWS(), now
+    if hooks.onGun then pcall(hooks.onGun, how) end
 end
 
 -- ===================== field events (v7) =====================
@@ -911,6 +1002,7 @@ local function activePhase(ph)
     end
     return true
 end
+activePhaseRef = activePhase
 
 local F = { phase = nil, qteDone = false, qteTries = 0, lastQteTap = -10, jumped = false,
     lastSend = nil, layoutLogged = {}, hist = {}, promptSeen = {}, runTaps = 0, runClicks = 0,
@@ -1423,7 +1515,10 @@ local function stepAuto(now, root, spd)
             end
             if tip and cfg.boost ~= "off" then holdBoost(now) end
         end
-        if R.boostHeld then pcall(gmStep, now) end   -- records any start meter while holding
+        if R.boostHeld then
+            pcall(checkBoostHold, now)
+            pcall(gmStep, now)                          -- records any start meter while holding
+        end
         -- the gun is the clock flipping to GO! (handled the instant it happens); these are backups
         if cfg.startMode == "now" then
             goNow("start mode NOW", true)
@@ -1455,10 +1550,12 @@ local function stepAuto(now, root, spd)
         -- smart rate: flat out until you're at top speed, then the fewest presses that keep you there
         if cfg.adapt and now - AR.lastAdj > 0.25 then
             AR.lastAdj = now
+            if ws > (R.wsPeak or 0) + 0.3 then R.wsPeak, R.wsPeakAt = ws, now end
             if not R.capAt then
-                if ws >= AR.cap - 1 then
+                if ws > 40 and now - (R.wsPeakAt or now) > 0.6 then
                     R.capAt = now
-                    log(string.format("top speed (ws %.1f) after %.2fs, %d presses", ws, now - R.goAt, R.presses))
+                    AR.cap = R.wsPeak
+                    log(string.format("top speed (ws %.1f) after %.2fs, %d presses", R.wsPeak, R.wsPeakAt - R.goAt, R.presses))
                 end
             elseif ws < AR.cap - 1.5 then
                 cfg.rate = math.min(cfg.maxRate, cfg.rate + 1)
@@ -1516,7 +1613,12 @@ connect(RunService.Heartbeat, function()
         lastGo = now
         pcall(checkGoText, now)
     end
-    if auto and R.state == "waiting" then pcall(readClock, now) end
+    if auto and R.state == "waiting" then
+        pcall(readClock, now)
+    elseif curKind == "run" and now - lastGo > 1 then
+        lastGo = now
+        pcall(readClock, now)                           -- keeps the gun watcher on with auto off too
+    end
     if now - lastText > 0.5 then
         lastText = now
         pcall(scanTexts)
@@ -1700,7 +1802,7 @@ mkBtn(3, 3, "field: on", function(b)
     b.Text = "field: " .. (cfg.field and "on" or "off")
     log("field assist " .. (cfg.field and "on (aim, run-up, jump)" or "off (field events are all yours, still recorded)"))
 end)
-mkBtn(1, 4, "boost: let go", function(b)
+mkBtn(1, 4, "boost: hold", function(b)
     cfg.boost = (cfg.boost == "release" and "hold") or (cfg.boost == "hold" and "off") or "release"
     if cfg.boost == "off" then releaseBoost("boost off") end
     b.Text = ({ release = "boost: let go", hold = "boost: hold", off = "boost: off" })[cfg.boost]
