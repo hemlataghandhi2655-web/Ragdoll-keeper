@@ -1,4 +1,4 @@
--- Ragdoll Soccer | Auto Goalkeeper v19  (Delta, mobile)
+-- Ragdoll Soccer | Auto Goalkeeper v20  (Delta, mobile)
 -- Full source. Run it with the loader (RagdollKeeper_loader.lua) so its size never matters:
 --   put this file in Delta's workspace folder (where RagdollGK_log.txt gets saved) and run the loader.
 -- Walks / sprints / dives your keeper through normal inputs only. No teleports, nothing written to the ball.
@@ -19,6 +19,14 @@
 --     Every shot logs where he was facing vs where the ball went, so the next log shows if it works
 --   * comes further off the line (up to 12) when the ball is 20-50 studs out: the same body
 --     covers more of the shooter's angle
+-- v20 (from your log - 5 shots: 1 saved, 1 goal, 3 wide):
+--   * the goal (#2) was a slow roller that an attacker ran onto and smashed first time. The log
+--     still filed it under the slow shot, so the real one never got its own line. Now a shot that
+--     gets re-touched before it reaches you is closed as "re-touched" and the new one is logged
+--   * dives go a little earlier on a laggy connection (+ half your ping): the server sees your
+--     keeper where he was that long ago, and you had 280-300ms spikes this match
+--   * between rounds it saw you as keeper while you were still in the lobby, 295 studs away, and
+--     tried to walk you to the goal with sprint on. Now it waits while you're 120+ studs from it
 -- v19 (from your log - 17 shots: 9 saved, 1 goal, the rest wide / not on you):
 --   * twice it froze in "you're steering" for 6s right after a jump / dive: the virtual tap that
 --     keeps the game in touch mode got counted as your thumb and its "lifted" never came. Now only
@@ -83,6 +91,7 @@ local cfg = {
     read        = true,    -- lean toward where the attacker on the ball is facing
     readWeight  = 0.7,     -- how far to lean (0 = pure angle play, 1 = fully on his facing line)
     readRange   = 10,      -- the attacker must be this close to the ball to count as the shooter
+    maxGoalDist = 120,     -- further than this from your goal (lobby, respawn): hands off
     getUp       = true,    -- knocked flat for 1.5s+: press jump / Space / W to get up
     diveCooldown = 2.0,    -- seconds between dives
     diveMinT    = 0.08,    -- under this it's too late, a dive only puts you on the floor
@@ -910,7 +919,8 @@ local function think()
                 -- run first; dive only in the last ~0.45s, when running won't get there
                 local canDive = not lob and not S.down and t >= cfg.diveMinT
                 -- dive at the latest moment it still gets there: the extra time lets the curve show
-                local diveT = math.clamp(latNeed / cfg.diveSpeed + 0.06, 0.2, cfg.diveLead)
+                -- + half your ping: the server sees your keeper where he was that long ago
+                local diveT = math.clamp(latNeed / cfg.diveSpeed + 0.06 + 0.5 * (S.lag or 0), 0.2, cfg.diveLead)
                 local timeToDive = canDive and t <= diveT and latNeed > runReach + 1.5 and latNeed > cfg.diveMin
                 local lastChance = canDive and t <= 0.2 and latNeed > 4
                 if cfg.diveKey ~= "none" and (timeToDive or lastChance) and os.clock() - S.lastDive > cfg.diveCooldown then
@@ -1178,8 +1188,14 @@ local function watchShot()
         if not c.minDist or dme < c.minDist then c.minDist = dme end
     end
     local near = c.minDist and c.minDist < 7
+    -- someone kicked it again on the way (not you): this shot is over, the next one gets its own line
+    local bv = ball.AssemblyLinearVelocity
+    local retouched = c.lastV and (bv - c.lastV).Magnitude > 25 and not near and now - c.start > 0.1
+    c.lastV = bv
     local result
-    if dep < -0.5 then
+    if retouched then
+        result = "re-touched before it reached you (new shot follows)"
+    elseif dep < -0.5 then
         result = (math.abs(lat) <= cfg.width / 2 and h <= cfg.height) and "GOAL" or "wide/over"
     elseif vn > 3 and now - c.start > 0.1 then
         result = near and "SAVED (you got it back out)" or "back out (not off you)"
@@ -1297,6 +1313,14 @@ local function stepKeeper()
     if not goal then S.status = "set your goal first"; stopWalking(b); return end
     if not validBall() and os.clock() - lastBallScan > 1 then findBall() end
     if not validBall() then S.status = "no ball found"; stopWalking(b); return end
+    -- lobby / respawn / walking out: don't drag you across the map
+    local gDist = flat(b.root.Position - goal.pos).Magnitude
+    if gDist > cfg.maxGoalDist then
+        S.status = string.format("too far from goal (%.0f studs) - waiting", gDist)
+        setSprint(false)
+        stopWalking(b)
+        return
+    end
 
     S.wantSprint = false
     local target = think()
@@ -1603,7 +1627,7 @@ end)
 
 findBall()
 loadControls()
-log("loaded v19, goal " .. (goal and "loaded" or "not set"))
+log("loaded v20, goal " .. (goal and "loaded" or "not set"))
 
 end, function(e)
     return tostring(e) .. "\n" .. tostring(debug.traceback())
