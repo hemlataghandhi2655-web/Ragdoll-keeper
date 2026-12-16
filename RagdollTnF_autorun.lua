@@ -1,0 +1,1550 @@
+-- Ragdoll Track n Field | Auto Run v4  (Delta, mobile) - sprints done the Realistic Athletics way
+-- v5 (your 60m + pole vault logs): the 60m was 6.491s with a 0.000s reaction off the gun.
+--   * START BOOST ("HOLD JUMP FOR A BETTER START"): holds the jump button in the blocks and lets go
+--     on the same frame as GO!, then logs the start result text (chip "boost")
+--   * stops pressing at the finish line: your game reports the finish (FinishReport, 6.491) - v4
+--     kept tapping for 5 more seconds after it. Logs the finish time per race
+--   * pole vault timing: v4 only looked for bars named Needle/Fill under "IN THE GREEN" text, and
+--     the vault one isn't named or worded like that, so it never saw it. v5 watches EVERYTHING that
+--     appears or moves on screen in field events (logged), and treats anything sliding across a
+--     bar with a green zone as the timing QTE: taps in the middle of the green (ping allowed for),
+--     finds the right button itself (RUN / jump / screen), keeps the one the game responds to
+--   * run-up taps are checked: in your first vault the taps went out but the game counted none
+--     (no ClickLog, walkspeed stuck at 12). Now if taps stop counting it switches how it taps
+--     (normal / the button's own handler / slower long presses) and logs which one works
+--   * your own taps vs its taps: the log was counting its taps as yours. Fixed
+-- v4 (your javelin log): auto did nothing there because v3 sat out field events on purpose. And
+--   v3 stopped recording your taps while auto was on, so the log never said which button you used
+--   to aim / throw - fixed, every tap you make in a field event is now logged with the needle.
+--   Field assist (chip "field"):
+--   * AIM: "TAP WHEN IT'S IN THE GREEN" - finds the green zone in the aim bar, follows the needle
+--     and taps as it crosses the middle of the green (allowing for your ping). It doesn't know yet
+--     which button the game wants: tries RUN, then the jump button, then the screen, and keeps the
+--     one that makes the game send its "aim"
+--   * RUN-UP: taps RUN while "RUN FASTER" is on screen (javelin + long jump)
+--   * LONG JUMP: taps jump the instant "JUMP!" shows (you were 2.2s late -> foul "trip")
+--   * the javelin THROW and high jump are still yours - do them and the log shows how they work
+-- From your 200m log: the race clock (TopHud Timer "Time") flips to "GO!" at the gun. Each RUN press
+-- adds ~2.5 walkspeed, top speed is walkspeed ~64 (63 studs/s), and 12/s already holds it.
+-- v3:
+--   * THE GUN: it listens to the race clock itself, so the first RUN press goes out the same frame
+--     the clock says GO! (v2.1 checked 10 times a second, and once started on "you started moving",
+--     which looks like it jumped the gun: that race died after 2.7s). Logs your reaction per race
+--   * flat out off the gun (16/s) until you hit top speed, then it drops to the fewest presses per
+--     second that keep you there (down to 9/s) - less stamina burnt for the same speed
+--   * DIRECT mode (what made the athletics script goated): if the RUN button has the game's own
+--     handler on it, it calls that instead of tapping the screen. It's tested while you're already
+--     at top speed (never at the start), kept if it counts, dropped if it doesn't. "tap" chip:
+--     auto / direct / screen
+--   * race summary per race: reaction (gun -> first press), time to top speed, presses, final clock
+--   * long jump / high jump / javelin / vault: still recorded for the next version (you're on it)
+-- (still: every press sends ClickLog to the server and the game has an anti-cheat. Nothing here
+--  hides from it; auto turns itself off if the server sends an anti-cheat message)
+
+local VERSION = "v5"
+
+local function showStartError(msg)
+    msg = tostring(msg)
+    pcall(warn, "[Auto Run] " .. msg)
+    pcall(function() (setclipboard or toclipboard)(msg) end)
+    pcall(function()
+        local sg = Instance.new("ScreenGui")
+        sg.Name = "RTnFError"
+        sg.ResetOnSpawn = false
+        sg.DisplayOrder = 1000
+        local t = Instance.new("TextButton")
+        t.Size = UDim2.new(0, 330, 0, 170)
+        t.Position = UDim2.new(0, 12, 0, 8)
+        t.BackgroundColor3 = Color3.fromRGB(70, 20, 20)
+        t.BorderSizePixel = 0
+        t.TextColor3 = Color3.new(1, 1, 1)
+        t.TextWrapped = true
+        t.TextXAlignment = Enum.TextXAlignment.Left
+        t.TextYAlignment = Enum.TextYAlignment.Top
+        t.Font = Enum.Font.Code
+        t.TextSize = 11
+        t.Text = "Auto Run " .. VERSION .. " didn't start. The error is copied, send it:\n\n" .. msg:sub(1, 700) .. "\n\n(tap to close)"
+        t.Parent = sg
+        t.MouseButton1Click:Connect(function() sg:Destroy() end)
+        local okH, hui = pcall(function() return gethui and gethui() end)
+        sg.Parent = (okH and hui) or game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
+    end)
+end
+
+local startOk, startErr = xpcall(function()
+
+local G = (getgenv and getgenv()) or _G
+if type(G.RTnFRun) == "table" and type(G.RTnFRun.unload) == "function" then pcall(G.RTnFRun.unload) end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local CAS = game:GetService("ContextActionService")
+local RS = game:GetService("ReplicatedStorage")
+local LP = Players.LocalPlayer
+local pg = LP:WaitForChild("PlayerGui")
+local VIM = nil
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
+local touchDevice = UIS.TouchEnabled
+local GUI_NAME = "RTnFRunGUI"
+local LOG_FILE = "RTnF_log.txt"
+local T0 = os.clock()
+
+local alive = true
+local conns = {}
+local function connect(sig, fn)
+    local c = sig:Connect(fn)
+    conns[#conns + 1] = c
+    return c
+end
+
+-- ===================== log =====================
+local logLines = {}
+local function log(s)
+    logLines[#logLines + 1] = string.format("%7.2f %s", os.clock() - T0, tostring(s))
+    if #logLines > 900 then table.remove(logLines, 1) end
+end
+local function copyLog()
+    local text = table.concat(logLines, "\n")
+    if writefile then pcall(writefile, LOG_FILE, text) end
+    if setclipboard then return (pcall(setclipboard, text)) end
+    return false
+end
+
+local function clamp(x, a, b) if x < a then return a elseif x > b then return b end return x end
+local function flat(v) return Vector3.new(v.X, 0, v.Z) end
+local function hasAny(s, words)
+    for _, w in ipairs(words) do if s:find(w, 1, true) then return w end end
+    return nil
+end
+local function insetY()
+    local ok, v = pcall(function() return GuiService:GetGuiInset() end)
+    return ok and v.Y or 0
+end
+
+-- ===================== character =====================
+local function charParts()
+    local ch = LP.Character
+    if not ch then return nil end
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    local root = ch:FindFirstChild("HumanoidRootPart") or ch:FindFirstChild("Root") or ch.PrimaryPart
+        or ch:FindFirstChild("Torso") or ch:FindFirstChild("UpperTorso")
+    local cm = nil
+    pcall(function() cm = ch:FindFirstChildWhichIsA("ControllerManager", true) end)
+    return ch, hum, root, cm
+end
+
+-- ===================== virtual input =====================
+local panelRef = nil
+local lastVirtual = { t = -10, x = 0, y = 0 }
+local lastKeyAt = -math.huge
+local function markVirtual(x, y) lastVirtual.t, lastVirtual.x, lastVirtual.y = os.clock(), x, y end
+local function isOurVirtual(pos)
+    local dt = os.clock() - lastVirtual.t
+    if dt < 0.05 then return true end           -- same moment as one of ours: ours
+    if dt > 0.3 then return false end
+    local iy = insetY()
+    return math.abs(pos.X - lastVirtual.x) < 40
+        and (math.abs(pos.Y - lastVirtual.y) < 40 or math.abs(pos.Y + iy - lastVirtual.y) < 40)
+end
+local function vtap(id, x, y, hold)
+    if not VIM then return false end
+    markVirtual(x, y)
+    pcall(VIM.SendTouchEvent, VIM, id, 0, x, y)
+    task.delay(hold or 0.03, function() pcall(VIM.SendTouchEvent, VIM, id, 2, x, y) end)
+    return true
+end
+local function btnCenter(btn)
+    local p, sz = btn.AbsolutePosition, btn.AbsoluteSize
+    return p.X + sz.X / 2, p.Y + sz.Y / 2 + insetY()
+end
+local function restoreTouch()
+    if not (VIM and touchDevice and panelRef and panelRef.Parent) then return end
+    local p = panelRef.AbsolutePosition
+    vtap(4300, p.X + 10, p.Y + 11 + insetY(), 0.03)
+end
+local function keyTap(kc, hold)
+    if not VIM then return false end
+    lastKeyAt = os.clock()
+    pcall(VIM.SendKeyEvent, VIM, true, kc, false, game)
+    task.delay(hold or 0.03, function() pcall(VIM.SendKeyEvent, VIM, false, kc, false, game) end)
+    return true
+end
+
+local function onPanel(pos)
+    if not (panelRef and panelRef.Parent) then return false end
+    local p, sz = panelRef.AbsolutePosition, panelRef.AbsoluteSize
+    for _, y in ipairs({ pos.Y, pos.Y - insetY() }) do
+        if pos.X >= p.X and pos.X <= p.X + sz.X and y >= p.Y and y <= p.Y + sz.Y then return true end
+    end
+    return false
+end
+
+local function visibleChain(d)
+    local x = d
+    while x and x ~= pg and x ~= game do
+        if x:IsA("GuiObject") and not x.Visible then return false end
+        if x:IsA("LayerCollector") and not x.Enabled then return false end
+        x = x.Parent
+    end
+    return true
+end
+
+-- the game's button under a screen point (touch positions may or may not include the top bar)
+local function buttonAt(pos)
+    for _, y in ipairs({ pos.Y, pos.Y - insetY() }) do
+        local ok, list = pcall(function() return pg:GetGuiObjectsAtPosition(pos.X, y) end)
+        if ok and type(list) == "table" then
+            for _, o in ipairs(list) do
+                if o:IsA("GuiButton") and not o:FindFirstAncestor(GUI_NAME) and visibleChain(o) then return o end
+            end
+        end
+    end
+    return nil
+end
+
+local function btnLabel(d)
+    local label = d.Name
+    if d:IsA("TextButton") and d.Text ~= "" then label = label .. "'" .. d.Text:sub(1, 16) .. "'" end
+    for _, c in ipairs(d:GetChildren()) do
+        if c:IsA("TextLabel") and c.Text ~= "" then label = label .. "'" .. c.Text:sub(1, 16) .. "'" end
+    end
+    return label
+end
+
+-- ===================== learn from you =====================
+-- every input you make while auto is off: what it was and when
+local events = {}          -- { t, key }
+local sources = {}         -- [key] = { kind, kc, btn, x, y, label }
+local secInputs = {}       -- this second's counts, for the 1s summary
+local auto = false
+local hooks = {}           -- filled in further down (these run before later locals exist)
+local function noteInput(key, src)
+    if hooks.onUserInput then pcall(hooks.onUserInput, src.label) end
+    sources[key] = src
+    events[#events + 1] = { t = os.clock(), key = key }
+    if #events > 600 then table.remove(events, 1) end
+    secInputs[src.label] = (secInputs[src.label] or 0) + 1
+end
+
+connect(UIS.InputBegan, function(input, gp)
+    if not alive then return end
+    local ty = input.UserInputType
+    if ty == Enum.UserInputType.Keyboard then
+        if os.clock() - lastKeyAt < 0.15 then return end -- ours
+        local kc = input.KeyCode
+        noteInput("key:" .. kc.Name, { kind = "key", kc = kc, label = kc.Name })
+    elseif ty == Enum.UserInputType.Touch or ty == Enum.UserInputType.MouseButton1 then
+        local pos = input.Position
+        if onPanel(pos) or isOurVirtual(pos) then return end
+        local b = buttonAt(pos)
+        if b then
+            noteInput("btn:" .. b:GetFullName(), { kind = "btn", btn = b, label = "btn " .. btnLabel(b) })
+        else
+            local gx, gy = math.floor(pos.X / 50), math.floor(pos.Y / 50)
+            local iy = insetY()
+            noteInput(string.format("pos:%d,%d", gx, gy), { kind = "pos", x = pos.X, y = pos.Y + iy,
+                label = string.format("screen@%d,%d", pos.X, pos.Y) })
+        end
+    elseif ty == Enum.UserInputType.Gamepad1 then
+        noteInput("pad:" .. input.KeyCode.Name, { kind = "key", kc = input.KeyCode, label = "pad " .. input.KeyCode.Name })
+    end
+end)
+
+-- the two inputs you used most in your last 60s of manual play
+local function topSources()
+    local now = os.clock()
+    local counts = {}
+    for _, e in ipairs(events) do
+        if now - e.t < 60 then counts[e.key] = (counts[e.key] or 0) + 1 end
+    end
+    local list = {}
+    for k, c in pairs(counts) do list[#list + 1] = { key = k, n = c } end
+    table.sort(list, function(a, b) return a.n > b.n end)
+    return list
+end
+
+-- ===================== remotes the game sends (read-only, counts only) =====================
+local secRemotes = {}
+local remoteArgs = {}
+local hooked = false
+if hookmetamethod and getnamecallmethod then
+    pcall(function()
+        local old
+        local handler = function(self, ...)
+            if alive then
+                local m = getnamecallmethod()
+                if (m == "FireServer" or m == "InvokeServer") and not (checkcaller and checkcaller()) then
+                    local okN, nm = pcall(function() return self.Name end)
+                    if okN and nm and hooks.onSend then pcall(hooks.onSend, nm, ...) end
+                    if okN and nm then
+                        secRemotes[nm] = (secRemotes[nm] or 0) + 1
+                        if not remoteArgs[nm] then
+                            local parts = {}
+                            for i, a in ipairs({ ... }) do
+                                if i > 4 then break end
+                                local ta = typeof(a)
+                                if ta == "string" or ta == "number" or ta == "boolean" then
+                                    parts[#parts + 1] = ta .. "=" .. tostring(a):sub(1, 20)
+                                else
+                                    parts[#parts + 1] = ta
+                                end
+                            end
+                            remoteArgs[nm] = table.concat(parts, ",")
+                        end
+                    end
+                end
+            end
+            return old(self, ...)
+        end
+        old = hookmetamethod(game, "__namecall", newcclosure and newcclosure(handler) or handler)
+        hooked = true
+    end)
+end
+
+-- ===================== race texts =====================
+-- whole words only ("go" not "good"), and not the leaderboards / signs in the world
+local TEXT_WORDS = { "go", "ready", "set", "tap", "spam", "press", "run", "sprint", "start", "finish",
+    "place", "time", "jump", "power", "angle", "lean", "false", "foul", "win", "lap", "hurdle", "q", "e",
+    "marks", "stamina", "tired", "release", "throw", "attempt", "no", "hold", "boost", "now", "plant", "push", "perfect", "good", "early", "late" }
+local function hasWord(low, words)
+    for _, w in ipairs(words) do
+        if low:find("%f[%w]" .. w .. "%f[%W]") then return w end
+    end
+    return nil
+end
+local seenTexts = {}
+local function scanTexts()
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") or d:IsA("TextButton") then
+            local t = d.Text
+            if t ~= "" and #t <= 40 and not d:FindFirstAncestor(GUI_NAME)
+                and not d:FindFirstAncestorWhichIsA("SurfaceGui") and not d:FindFirstAncestorWhichIsA("BillboardGui") then
+                local low = " " .. string.lower(t) .. " "
+                if hasWord(low, TEXT_WORDS) and visibleChain(d) then
+                    local key = d:GetFullName() .. "|" .. t
+                    if not seenTexts[key] then
+                        seenTexts[key] = true
+                        log(string.format("text: '%s' (%s)", t, d.Name))
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ===================== recon =====================
+local function recon()
+    log("===== RECON =====")
+    local exe = "?"
+    pcall(function() exe = tostring(identifyexecutor()) end)
+    log(string.format("place=%s touch=%s vim=%s hook=%s getconnections=%s executor=%s", tostring(game.PlaceId),
+        tostring(touchDevice), tostring(VIM ~= nil), tostring(hooked), tostring(getconnections ~= nil), exe))
+    local ch, hum, root, cm = charParts()
+    log(string.format("char=%s humanoid=%s root=%s controller=%s walkspeed=%s base=%s", ch and ch.Name or "-",
+        tostring(hum ~= nil), root and root.Name or "-", tostring(cm ~= nil),
+        tostring(hum and hum.WalkSpeed), tostring(cm and cm.BaseMoveSpeed)))
+    local btns = {}
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiButton") and d.AbsoluteSize.X > 4 and not d:FindFirstAncestor(GUI_NAME) and visibleChain(d) then
+            btns[#btns + 1] = string.format("%s@%d,%d", btnLabel(d), d.AbsolutePosition.X, d.AbsolutePosition.Y)
+            if #btns >= 50 then break end
+        end
+    end
+    log("on-screen buttons: " .. table.concat(btns, " | "))
+    local okI, info = pcall(function() return CAS:GetAllBoundActionInfo() end)
+    if okI and type(info) == "table" then
+        local parts = {}
+        for name, data in pairs(info) do
+            local keys = {}
+            if type(data) == "table" and type(data.inputTypes) == "table" then
+                for _, it in ipairs(data.inputTypes) do keys[#keys + 1] = (tostring(it):gsub("Enum%.", "")) end
+            end
+            parts[#parts + 1] = tostring(name) .. "[" .. table.concat(keys, ",") .. "]"
+        end
+        log("bound actions: " .. table.concat(parts, " | "))
+    end
+    if getconnections then
+        for _, sigName in ipairs({ "InputBegan", "InputEnded", "TouchTap", "TouchStarted", "JumpRequest" }) do
+            local srcs = {}
+            local okS, sig = pcall(function() return UIS[sigName] end)
+            if okS and sig then
+                local okL, list = pcall(getconnections, sig)
+                if okL and type(list) == "table" then
+                    for _, c in ipairs(list) do
+                        local okF, fn = pcall(function() return c.Function end)
+                        if okF and type(fn) == "function" then
+                            local okSrc, src = pcall(debug.info, fn, "s")
+                            if okSrc and type(src) == "string" and not src:find("CoreGui", 1, true)
+                                and not src:find("CorePackages", 1, true) then
+                                srcs[#srcs + 1] = src:match("[^%.]+%.[^%.]+$") or src
+                            end
+                        end
+                    end
+                end
+            end
+            if #srcs > 0 then log("UIS." .. sigName .. " handled by: " .. table.concat(srcs, ", ")) end
+        end
+    end
+    local rem = {}
+    for _, d in ipairs(RS:GetDescendants()) do
+        if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+            rem[#rem + 1] = d.Name
+            if #rem >= 70 then break end
+        end
+    end
+    log("remotes: " .. table.concat(rem, ", "))
+    local texts = {}
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and not d:FindFirstAncestor(GUI_NAME) and visibleChain(d) then
+            texts[#texts + 1] = d.Name .. "='" .. d.Text:sub(1, 24) .. "'"
+            if #texts >= 40 then break end
+        end
+    end
+    log("visible texts: " .. table.concat(texts, " | "))
+    local top = {}
+    for _, c in ipairs(workspace:GetChildren()) do
+        top[#top + 1] = c.Name
+        if #top >= 40 then break end
+    end
+    log("workspace: " .. table.concat(top, ", "))
+    log("===== END RECON =====")
+end
+
+-- ===================== auto run =====================
+
+-- ===================== helpers for args =====================
+local function argSummary(...)
+    local parts = {}
+    for i, a in ipairs({ ... }) do
+        if i > 6 then break end
+        local ta = typeof(a)
+        if ta == "string" or ta == "boolean" then
+            parts[#parts + 1] = tostring(a):sub(1, 24)
+        elseif ta == "number" then
+            parts[#parts + 1] = string.format("%.3f", a)
+        elseif ta == "Vector3" then
+            parts[#parts + 1] = string.format("V3(%.1f,%.1f,%.1f)", a.X, a.Y, a.Z)
+        elseif ta == "Instance" then
+            parts[#parts + 1] = "I:" .. a.Name
+        elseif ta == "table" then
+            local n, sub = 0, {}
+            for k, v in pairs(a) do
+                n = n + 1
+                if n <= 4 then sub[#sub + 1] = tostring(k) .. "=" .. tostring(v):sub(1, 12) end
+            end
+            parts[#parts + 1] = "{" .. table.concat(sub, ",") .. (n > 4 and ",..." or "") .. "}"
+        else
+            parts[#parts + 1] = ta
+        end
+    end
+    return table.concat(parts, ", ")
+end
+
+-- ===================== meters (stamina / power / angle bars) =====================
+local METER_WORDS = { "stamina", "energy", "fill", "bar", "power", "meter", "progress", "charge", "angle",
+    "gauge", "fatigue", "boost", "needle", "pointer", "marker", "speed", "timing", "zone" }
+local meters, nMeters = {}, 0
+local function meterReading(d)
+    local s = d.Size
+    local v = (s.Y.Scale > 0.95 or s.Y.Scale == 0) and s.X.Scale or s.Y.Scale
+    return v, d.Rotation, d.Position.X.Scale
+end
+local function scanMeters()
+    for _, d in ipairs(pg:GetDescendants()) do
+        if nMeters >= 60 then break end
+        if (d:IsA("Frame") or d:IsA("ImageLabel")) and not meters[d] and not d:FindFirstAncestor(GUI_NAME) then
+            local nm = string.lower(d.Name .. " " .. (d.Parent and d.Parent.Name or ""))
+            if hasAny(nm, METER_WORDS) then
+                local v, rot, px = meterReading(d)
+                meters[d] = { v = v, rot = rot, px = px, changedAt = -10,
+                    label = (d.Parent and (d.Parent.Name .. ".") or "") .. d.Name }
+                nMeters = nMeters + 1
+            end
+        end
+    end
+end
+local secMeters = {}
+local function pollMeters(now)
+    for d, m in pairs(meters) do
+        if not d.Parent then
+            meters[d] = nil
+            nMeters = nMeters - 1
+        else
+            local v, rot, px = meterReading(d)
+            if math.abs(v - m.v) > 0.02 or math.abs(rot - m.rot) > 2 or math.abs(px - m.px) > 0.02 then
+                m.v, m.rot, m.px, m.changedAt = v, rot, px, now
+                if visibleChain(d) then
+                    secMeters[m.label] = string.format("%.2f%s%s", v, math.abs(rot) > 0.5 and string.format(" rot%.0f", rot) or "",
+                        (px > 0.01 and px < 0.99) and string.format(" x%.2f", px) or "")
+                end
+            end
+        end
+    end
+end
+local function liveMeters(now)
+    local parts = {}
+    for d, m in pairs(meters) do
+        if d.Parent and now - m.changedAt < 3 and visibleChain(d) then
+            parts[#parts + 1] = string.format("%s=%.2f%s", m.label, m.v, math.abs(m.rot) > 0.5 and string.format("/rot%.0f", m.rot) or "")
+        end
+    end
+    return #parts > 0 and table.concat(parts, " ") or "none moving"
+end
+
+-- ===================== event state =====================
+local FIELD_WORDS = { "jump", "javelin", "vault", "throw", "shot put", "discus", "hammer" }
+local evLabel, phaseLabel = nil, nil
+local curEvent, curPhase, curKind = "?", "?", "?"
+local function findLabels()
+    if evLabel and evLabel.Parent and phaseLabel and phaseLabel.Parent then return end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            if d.Name == "EventValue" then evLabel = d elseif d.Name == "Phase" then phaseLabel = d end
+        end
+    end
+end
+-- the Phase text ("HEAT 2" / "HIGH JUMP 0/9") decides; the Event text flips to the NEXT event
+-- before the race is over (v1: it said "High Jump" while you were still running at 55)
+local function eventKindOf(ev, phase)
+    local p = string.lower(phase or "")
+    if p ~= "" then
+        if hasAny(p, FIELD_WORDS) then return "field" end
+        if p:match("%d+%s*m") or hasAny(p, { "heat", "final", "semi", "hurdle", "dash", "sprint", "relay", "race" }) then return "run" end
+    end
+    local s = string.lower(ev or "")
+    if hasAny(s, FIELD_WORDS) then return "field" end
+    if s:match("%d+%s*m") or hasAny(s, { "hurdle", "dash", "sprint", "relay" }) then return "run" end
+    return "?"
+end
+local function updateEvent()
+    findLabels()
+    local ev = evLabel and evLabel.Parent and evLabel.Text or curEvent
+    local ph = (phaseLabel and phaseLabel.Parent and visibleChain(phaseLabel)) and phaseLabel.Text or ""
+    local kind = eventKindOf(ev, ph)
+    if ev ~= curEvent or ph ~= curPhase then
+        log(string.format("event: %s | phase: %s | kind: %s", ev, ph ~= "" and ph or "-", kind))
+        curEvent, curPhase = ev, ph
+    end
+    curKind = kind
+end
+
+-- ===================== what the server tells you (read-only) =====================
+local LISTEN = { StartCheck = true, Status = true, ACNotice = true, ACKicked = true, FinishReport = true,
+    ChooseNextEvent = true, HighJumpInput = true, LongJumpInput = true, JavelinInput = true, VaultInput = true,
+    AthleteKnock = true, AthleteKnockDone = true, ForceRecover = true, HurdleHit = true, EventCoins = true,
+    WorldRecordAnnouncement = true }
+local lastServerLog = {}
+local setAutoRef = nil
+for _, d in ipairs(RS:GetDescendants()) do
+    if d:IsA("RemoteEvent") and LISTEN[d.Name] then
+        local nm = d.Name
+        connect(d.OnClientEvent, function(...)
+            if not alive then return end
+            local now = os.clock()
+            if nm ~= "ACNotice" and nm ~= "ACKicked" and now - (lastServerLog[nm] or 0) < 0.25 then return end
+            lastServerLog[nm] = now
+            log(string.format("server -> %s: %s", nm, argSummary(...)))
+            if (nm == "ACNotice" or nm == "ACKicked") and setAutoRef then
+                log("!! anti-cheat message from the server - auto switched OFF")
+                pcall(setAutoRef, false)
+            end
+        end)
+    end
+end
+
+-- what your game sends on a jump / throw / vault / start, with the meters at that moment
+local FIELD_SEND = { LongJumpInput = true, HighJumpInput = true, JavelinInput = true, VaultInput = true, StartCheck = true }
+hooks.onSend = function(nm, ...)
+    if FIELD_SEND[nm] then
+        local now = os.clock()
+        log(string.format("you sent %s(%s) | event %s | meters: %s", nm, argSummary(...), curEvent, liveMeters(now)))
+    end
+end
+
+-- ===================== auto run (v3: the Realistic Athletics way) =====================
+-- rate = RUN presses per second. "smart": sprint off the gun, then hold the top speed with as few
+-- presses as it takes. fixed rates are there to compare.
+local cfg = { adapt = true, rate = 16, startMode = "watch", tapMode = "auto",
+    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = true }
+local R = { state = "idle", startT = 0, slowSince = nil, topSpeed = 0, goTextAt = -10, doneAt = 0,
+    fieldNoted = nil, goAt = nil, firstPressAt = nil, capAt = nil, presses = 0 }
+local nextPress, pressN = 0, 0
+local AR = { lastAdj = 0, cap = 63.5 }
+local runBtn = nil
+
+local function findRunButton()
+    if runBtn and runBtn.Parent and visibleChain(runBtn) then return runBtn end
+    runBtn = nil
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiButton") and not d:FindFirstAncestor(GUI_NAME) then
+            local lab = string.lower(btnLabel(d))
+            if (d.Name == "RunButton" or lab:find("'run'", 1, true)) and visibleChain(d) then
+                runBtn = d
+                break
+            end
+        end
+    end
+    return runBtn
+end
+
+-- ---- direct mode: call the game's own RUN handler instead of tapping the screen ----
+local direct = { state = "untested", sig = nil, fns = nil, tests = 0, ok = 0, clickLogAt = -10, btn = nil }
+local function gameHandlers(btn, sigName)
+    local out = {}
+    if not getconnections then return out end
+    local okS, sig = pcall(function() return btn[sigName] end)
+    if not okS or not sig then return out end
+    local ok, list = pcall(getconnections, sig)
+    if not ok or type(list) ~= "table" then return out end
+    for _, c in ipairs(list) do
+        local okF, fn = pcall(function() return c.Function end)
+        if okF and type(fn) == "function" then
+            local okSrc, src = pcall(debug.info, fn, "s")
+            if okSrc and type(src) == "string" and not src:find("CoreGui", 1, true) and not src:find("CorePackages", 1, true) then
+                out[#out + 1] = fn
+            end
+        end
+    end
+    return out
+end
+local function prepDirect(b)
+    if direct.btn == b and direct.fns then return true end
+    direct.btn, direct.sig, direct.fns = b, nil, nil
+    for _, sigName in ipairs({ "Activated", "MouseButton1Down", "MouseButton1Click", "InputBegan", "TouchTap" }) do
+        local list = gameHandlers(b, sigName)
+        if #list > 0 then
+            direct.sig, direct.fns = sigName, list
+            log(string.format("direct: RUN button has %d game handler(s) on %s", #list, sigName))
+            return true
+        end
+    end
+    if direct.state == "untested" then
+        direct.state = "no"
+        log("direct: RUN button has no handlers of its own (the game reads the touch itself) - screen taps it is")
+    end
+    return false
+end
+local function callDirect(b)
+    local p, sz = b.AbsolutePosition, b.AbsoluteSize
+    local cx, cy = p.X + sz.X / 2, p.Y + sz.Y / 2
+    local fake = { UserInputType = Enum.UserInputType.Touch, UserInputState = Enum.UserInputState.Begin,
+        Position = Vector3.new(cx, cy, 0), KeyCode = Enum.KeyCode.Unknown, Delta = Vector3.zero }
+    for _, fn in ipairs(direct.fns) do
+        task.spawn(function()
+            if direct.sig == "MouseButton1Down" then pcall(fn, cx, cy)
+            elseif direct.sig == "MouseButton1Click" then pcall(fn)
+            elseif direct.sig == "TouchTap" then pcall(fn, { Vector2.new(cx, cy) }, false)
+            else pcall(fn, fake, false) end
+        end)
+    end
+end
+local function screenTap(b)
+    local x, y = btnCenter(b)
+    vtap((pressN % 2 == 0) and 4102 or 4101, x, y, 0.03)
+end
+local function humWS()
+    local _, hum = charParts()
+    return hum and tonumber(hum.WalkSpeed) or 0
+end
+-- one RUN press, the best way that works
+local function press(now)
+    local b = findRunButton()
+    if not b then return end
+    pressN = pressN + 1
+    R.presses = R.presses + 1
+    if not R.firstPressAt then R.firstPressAt = now end
+    -- the start is never spent testing: direct gets tried only once you're cruising at top speed
+    local useDirect = cfg.tapMode == "direct"
+        or (cfg.tapMode == "auto" and (direct.state == "works" or (direct.state == "untested" and R.capAt ~= nil)))
+    if useDirect and prepDirect(b) then
+        local before = humWS()
+        callDirect(b)
+        if direct.state == "untested" then
+            -- did it count? (ClickLog went out, or your speed went up) - if not, tap for real right away
+            direct.tests = direct.tests + 1
+            local t0 = now
+            task.delay(0.15, function()
+                if direct.clickLogAt >= t0 or humWS() > before + 0.5 then
+                    direct.ok = direct.ok + 1
+                else
+                    screenTap(b)
+                end
+                if direct.tests >= 4 and direct.state == "untested" then
+                    if direct.ok >= 3 then
+                        direct.state = "works"
+                        log(string.format("direct: calling the RUN handler works (%d/%d counted) - no screen taps from now on", direct.ok, direct.tests))
+                    else
+                        direct.state = "no"
+                        log(string.format("direct: only %d/%d calls counted - back to screen taps", direct.ok, direct.tests))
+                    end
+                end
+            end)
+        end
+    else
+        screenTap(b)
+    end
+end
+
+-- what your game sends: the field-event recorder from before + ClickLog for the direct check
+local prevOnSend = hooks.onSend
+hooks.onSend = function(nm, ...)
+    if nm == "ClickLog" then direct.clickLogAt = os.clock() end
+    if prevOnSend then prevOnSend(nm, ...) end
+end
+
+local releaseBoost              -- defined with the start boost further down
+local function setAuto(on)
+    if on == auto then return true end
+    auto = on
+    if on then
+        R.state = "idle"
+        log(string.format("auto ON (start: %s, presses: %s, tap: %s)", cfg.startMode,
+            cfg.adapt and "smart" or (cfg.rate .. "/s"), cfg.tapMode))
+    else
+        releaseBoost("auto off")
+        log("auto OFF")
+        task.delay(0.1, restoreTouch)
+    end
+    return true
+end
+setAutoRef = setAuto
+
+-- ---- the gun: the race clock flips to "GO!" (seen the same frame it happens) ----
+local clockLabel, clockVal, clockRunningAt = nil, nil, -10
+local clockConn = nil
+local goNow -- forward
+local function isGoText(t)
+    t = string.lower(t):gsub("<[^>]->", ""):gsub("%s", "")
+    return t == "go" or t == "go!" or t == "go!!" or t == "go!!!"
+end
+local function readClock(now)
+    if not (clockLabel and clockLabel.Parent) then
+        clockLabel = nil
+        if clockConn then clockConn:Disconnect() clockConn = nil end
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("TextLabel") and d.Name == "Time" and not d:FindFirstAncestor(GUI_NAME) then
+                clockLabel = d
+                break
+            end
+        end
+        if clockLabel then
+            clockConn = clockLabel:GetPropertyChangedSignal("Text"):Connect(function()
+                if not alive then return end
+                local t = clockLabel.Text
+                if isGoText(t) then
+                    R.goTextAt = os.clock()
+                    if auto and R.state == "waiting" and goNow then goNow("GO! on the race clock") end
+                end
+            end)
+            conns[#conns + 1] = clockConn
+        end
+    end
+    if not clockLabel then return nil end
+    local digits = clockLabel.Text:gsub("[^%d%.]", "")
+    local v = tonumber(digits)
+    if v then
+        if clockVal and v > clockVal + 0.001 and v - clockVal < 3 then clockRunningAt = now end
+        clockVal = v
+    end
+    return v
+end
+local userTappedRunAt = -10
+connect(UIS.InputBegan, function(input)
+    if not (alive and auto) then return end
+    local ty = input.UserInputType
+    if ty == Enum.UserInputType.Touch or ty == Enum.UserInputType.MouseButton1 then
+        local pos = input.Position
+        if isOurVirtual(pos) then return end
+        local b = buttonAt(pos)
+        if b and runBtn and b == runBtn then userTappedRunAt = os.clock() end
+    end
+end)
+
+-- START BOOST: "HOLD JUMP FOR A BETTER START" - hold the jump button in the blocks, let go on GO!
+local function jumpButton()
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Name == "JumpButton" and visibleChain(d) then return d end
+    end
+    return nil
+end
+local function holdTipVisible()
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and string.lower(d.Text):find("hold jump", 1, true) and visibleChain(d) then return true end
+    end
+    return false
+end
+releaseBoost = function(why)
+    if R.boostHeld and VIM then
+        pcall(VIM.SendTouchEvent, VIM, 4120, 2, R.boostHeld.x, R.boostHeld.y)
+        if why then log(string.format("boost: let go of jump (%s) after holding %.2fs", why, os.clock() - R.boostHeld.t)) end
+    end
+    R.boostHeld = nil
+end
+local function holdBoost(now)
+    if R.boostHeld or not VIM or now - (R.boostTried or -10) < 2 then return end
+    R.boostTried = now
+    if not holdTipVisible() then return end
+    local jb = jumpButton()
+    if not jb then return end
+    local x, y = btnCenter(jb)
+    markVirtual(x, y)
+    pcall(VIM.SendTouchEvent, VIM, 4120, 0, x, y)
+    R.boostHeld = { x = x, y = y, t = now }
+    log("boost: holding jump in the blocks")
+end
+local function resultText()
+    local r = pg:FindFirstChild("Result", true)
+    return (r and r:IsA("TextLabel")) and r.Text or nil
+end
+-- your game reports the finish (FinishReport: place-ish number, your time) - stop pressing right there
+hooks.onFinish = function(a, b)
+    if R.state == "running" then
+        local now = os.clock()
+        R.state = "done"
+        R.doneAt = now
+        log(string.format("FINISH: %s s (FinishReport %s, %s) | reaction %.3fs | top speed %.1f | %d presses | to top speed %s",
+            type(b) == "number" and string.format("%.3f", b) or "?", tostring(a), tostring(b),
+            R.firstPressAt and (R.firstPressAt - R.goAt) or -1, R.topSpeed, R.presses,
+            R.capAt and string.format("%.2fs", R.capAt - R.goAt) or "never"))
+    end
+end
+
+goNow = function(how)
+    local now = os.clock()
+    releaseBoost("GO")
+    R.state = "running"
+    R.startT = now
+    R.goAt = now
+    R.slowSince = nil
+    R.topSpeed = 0
+    R.capAt = nil
+    R.firstPressAt = nil
+    R.presses = 0
+    if cfg.adapt then cfg.rate = cfg.burst end
+    nextPress = now
+    press(now)                     -- first press this very frame
+    nextPress = now + 1 / clamp(cfg.rate, 2, 30)
+    log("GO: " .. how)
+    task.delay(1.0, function()
+        local r = resultText()
+        if r and r ~= "" then log("start result: '" .. r .. "'") end
+    end)
+end
+
+-- ===================== field events (v5) =====================
+-- javelin: "TAP WHEN IT'S IN THE GREEN" aim needle -> JavelinInput("aim", 0..1), run-up, throw.
+-- long jump: "CLICK TO RUN FASTER", "JUMP!" at the board. pole vault: "TAP RUN TO RUN FASTER",
+-- then a takeoff timing thing -> VaultInput("takeoff", t, 0.894 = how well you hit it, ...).
+local F = { phase = nil, qteDone = false, qteTries = 0, qteMethod = 1, lastQteTap = -10, jumped = false,
+    lastSend = nil, layoutLogged = {}, hist = {}, promptSeen = {}, runTaps = 0, runClicks = 0,
+    runMode = 1, runCheckAt = 0 }
+local QTE_METHODS = { "RUN button", "jump button", "screen centre" }
+local RUN_MODES = { "screen 16/s", "direct", "screen 9/s long press" }
+local clickCount = 0
+
+-- ---- prompts ----
+local promptLabels, promptScanAt = {}, -10
+connect(pg.DescendantAdded, function(d)
+    if d:IsA("TextLabel") then promptLabels[#promptLabels + 1] = d end
+end)
+local function refreshPromptLabels(now)
+    if now - promptScanAt < 2 then return end
+    promptScanAt = now
+    promptLabels = {}
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and not d:FindFirstAncestor(GUI_NAME)
+            and not d:FindFirstAncestorWhichIsA("SurfaceGui") and not d:FindFirstAncestorWhichIsA("BillboardGui") then
+            promptLabels[#promptLabels + 1] = d
+        end
+    end
+end
+local function readPrompts(now)
+    refreshPromptLabels(now)
+    local p = { runFaster = false, inGreen = false, jumpNow = false, text = nil }
+    for _, d in ipairs(promptLabels) do
+        if d.Parent and d.Text ~= "" then
+            local t = string.lower(d.Text)
+            local compact = t:gsub("%s", "")
+            local rf = t:find("run faster", 1, true) ~= nil
+            local ig = t:find("in the green", 1, true) ~= nil
+            local jn = compact == "jump!" or compact == "jump!!"
+            if (rf or ig or jn) and visibleChain(d) then
+                p.runFaster = p.runFaster or rf
+                p.inGreen = p.inGreen or ig
+                p.jumpNow = p.jumpNow or jn
+                p.text = d.Text
+            end
+        end
+    end
+    return p
+end
+
+-- ---- GUI motion recorder: what appears / moves on screen during field events ----
+-- (the vault timing thing never showed up in v4's log because it isn't named like a bar)
+local GM = { objs = {}, scanAt = -10, snap = {}, vis = {}, changes = {}, lastLog = 0, appearLog = 0, stepAt = -10 }
+local function gmRefresh(now)
+    if now - GM.scanAt < 1.5 then return end
+    GM.scanAt = now
+    GM.objs = {}
+    for _, sg in ipairs(pg:GetChildren()) do
+        if sg:IsA("ScreenGui") and sg.Enabled and sg.Name ~= GUI_NAME then
+            for _, d in ipairs(sg:GetDescendants()) do
+                if d:IsA("GuiObject") then
+                    GM.objs[#GM.objs + 1] = d
+                    if #GM.objs >= 1200 then break end
+                end
+            end
+        end
+    end
+end
+connect(pg.DescendantAdded, function(d)
+    if alive and curKind == "field" and d:IsA("GuiObject") and not d:FindFirstAncestor(GUI_NAME) then
+        task.defer(function()
+            if d.Parent and visibleChain(d) and os.clock() - GM.appearLog > 0.05 then
+                GM.appearLog = os.clock()
+                local ap, as = d.AbsolutePosition, d.AbsoluteSize
+                log(string.format("gui new: %s [%s %.0fx%.0f @%.0f,%.0f]", d:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", ""),
+                    d.ClassName, as.X, as.Y, ap.X, ap.Y))
+            end
+        end)
+    end
+end)
+local function gmKey(d)
+    local ap, as = d.AbsolutePosition, d.AbsoluteSize
+    return math.floor(ap.X) .. "," .. math.floor(ap.Y) .. "," .. math.floor(as.X) .. "," .. math.floor(as.Y) .. "," .. math.floor(d.Rotation)
+end
+local function shortName(d)
+    return (d:GetFullName():gsub("^Players%.[^%.]+%.PlayerGui%.", ""))
+end
+local function gmStep(now)
+    if now - GM.stepAt < 0.05 then return end
+    GM.stepAt = now
+    gmRefresh(now)
+    for _, d in ipairs(GM.objs) do
+        if d.Parent then
+            local key = gmKey(d)
+            local prev = GM.snap[d]
+            if prev and prev ~= key then
+                local c = GM.changes[d]
+                if not c then c = { n = 0 } GM.changes[d] = c end
+                c.n = c.n + 1
+                c.last = now
+            end
+            GM.snap[d] = key
+            local v = d.Visible
+            if GM.vis[d] == false and v and visibleChain(d) and now - GM.appearLog > 0.05 then
+                GM.appearLog = now
+                local ap, as = d.AbsolutePosition, d.AbsoluteSize
+                log(string.format("gui shows: %s [%s %.0fx%.0f @%.0f,%.0f]", shortName(d), d.ClassName, as.X, as.Y, ap.X, ap.Y))
+            end
+            GM.vis[d] = v
+        end
+    end
+    if now - GM.lastLog >= 1 then
+        GM.lastLog = now
+        local parts = {}
+        for d, c in pairs(GM.changes) do
+            if c.n >= 3 and d.Parent and visibleChain(d) then
+                local ap, as = d.AbsolutePosition, d.AbsoluteSize
+                parts[#parts + 1] = string.format("%s[%.0fx%.0f @%.0f,%.0f r%.0f]", shortName(d), as.X, as.Y, ap.X, ap.Y, d.Rotation)
+                if #parts >= 6 then break end
+            end
+        end
+        if #parts > 0 then log("gui moving: " .. table.concat(parts, " | ")) end
+        GM.changes = {}
+    end
+end
+local function movingNow()
+    local parts = {}
+    for d, c in pairs(GM.changes) do
+        if c.n >= 1 and d.Parent and visibleChain(d) then
+            local ap, as = d.AbsolutePosition, d.AbsoluteSize
+            parts[#parts + 1] = string.format("%s[%.0fx%.0f @%.0f,%.0f r%.0f]", shortName(d), as.X, as.Y, ap.X, ap.Y, d.Rotation)
+            if #parts >= 5 then break end
+        end
+    end
+    return #parts > 0 and table.concat(parts, " | ") or "nothing moving"
+end
+
+-- ---- timing QTE: a needle sliding across a bar with a green zone (any naming) ----
+local function isGreen(c)
+    local col, trans = c.BackgroundColor3, c.BackgroundTransparency
+    if (c:IsA("ImageLabel") or c:IsA("ImageButton")) and trans > 0.9 then col, trans = c.ImageColor3, c.ImageTransparency end
+    local nm = string.lower(c.Name)
+    local named = nm:find("green", 1, true) or nm:find("zone", 1, true) or nm:find("target", 1, true)
+        or nm:find("perfect", 1, true) or nm:find("sweet", 1, true) or nm:find("good", 1, true)
+    return named or (col.G > 0.5 and col.R < 0.55 and col.B < 0.55 and trans < 0.9)
+end
+-- find (needle, zone, axis) among what's moving right now
+local function findQTE()
+    local q = F.qte
+    if q and q.needle.Parent and q.zone.Parent and visibleChain(q.needle) and q.zone.Visible then
+        return q.needle, q.zone, q.bar, q.axis
+    end
+    F.qte = nil
+    for d, c in pairs(GM.changes) do
+        if c.n >= 1 and d.Parent and d.Visible then
+            local nm = string.lower(d.Name)
+            local bar = d.Parent
+            if bar and bar:IsA("GuiObject") and visibleChain(d) then
+                for _, s in ipairs(bar:GetChildren()) do
+                    if s ~= d and s:IsA("GuiObject") and s.Visible and isGreen(s) then
+                        local bs, zs = bar.AbsoluteSize, s.AbsoluteSize
+                        local axis = (bs.X >= bs.Y) and "X" or "Y"
+                        local along = axis == "X" and zs.X / math.max(bs.X, 1) or zs.Y / math.max(bs.Y, 1)
+                        local ns = d.AbsoluteSize
+                        local nAlong = axis == "X" and ns.X / math.max(bs.X, 1) or ns.Y / math.max(bs.Y, 1)
+                        if along > 0.02 and along < 0.8 and nAlong < 0.25 and not nm:find("green", 1, true) then
+                            F.qte = { needle = d, zone = s, bar = bar, axis = axis }
+                            return d, s, bar, axis
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+local function center(o, axis)
+    local p, s = o.AbsolutePosition, o.AbsoluteSize
+    if axis == "X" then return p.X + s.X / 2 end
+    return p.Y + s.Y / 2
+end
+local function span(o, axis)
+    local p, s = o.AbsolutePosition, o.AbsoluteSize
+    if axis == "X" then return p.X, p.X + s.X end
+    return p.Y, p.Y + s.Y
+end
+
+local function tapMethod(method)
+    if method == "RUN button" then
+        local b = findRunButton()
+        if b then screenTap(b) return true end
+    elseif method == "jump button" then
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("GuiButton") and d.Name == "JumpButton" and visibleChain(d) then screenTap(d) return true end
+        end
+    elseif method == "screen centre" then
+        local vp = workspace.CurrentCamera.ViewportSize
+        vtap(4103, vp.X / 2, vp.Y / 2, 0.04)
+        return true
+    end
+    return false
+end
+
+-- what the game sends during field events / runs
+local prevOnSend2 = hooks.onSend
+hooks.onSend = function(nm, ...)
+    if nm == "ClickLog" then clickCount = clickCount + 1 end
+    if FIELD_SEND[nm] then
+        local args = { ... }
+        F.lastSend = { nm = nm, kind = tostring(args[1]), t = os.clock() }
+        if curKind == "field" then log("  (on screen right then: " .. movingNow() .. ")") end
+    end
+    if hooks.onFinish and nm == "FinishReport" then pcall(hooks.onFinish, ...) end
+    if prevOnSend2 then prevOnSend2(nm, ...) end
+end
+
+local function qteStep(now)
+    local needle, zone, bar, axis = findQTE()
+    if not needle then return false end
+    if not F.layoutLogged[bar] then
+        F.layoutLogged[bar] = true
+        local zl, zr = span(zone, axis)
+        local bl, br = span(bar, axis)
+        log(string.format("QTE found: needle %s, green %s (%.0f-%.0f of bar %.0f-%.0f, axis %s)", needle.Name, zone.Name, zl, zr, bl, br, axis))
+    end
+    local x = center(needle, axis)
+    local h = F.hist
+    h[#h + 1] = { t = now, x = x }
+    while #h > 2 and now - h[1].t > 0.12 do table.remove(h, 1) end
+    local v = (#h >= 2 and h[#h].t > h[1].t) and (h[#h].x - h[1].x) / (h[#h].t - h[1].t) or 0
+    local okP, ping = pcall(function() return LP:GetNetworkPing() end)
+    local lead = 0.04 + 0.5 * ((okP and type(ping) == "number") and ping or 0.05)
+    local px = x + v * lead
+    local zl, zr = span(zone, axis)
+    local bl, br = span(bar, axis)
+    local c, w = (zl + zr) / 2, zr - zl
+    -- a timing needle sweeps the bar fast; slow creep (a filling stamina bar etc.) isn't a QTE
+    if math.abs(v) < (br - bl) * 0.3 then return true end
+    if F.qteTries >= 6 then
+        if not F.qteGaveUp then F.qteGaveUp = true log("QTE: 6 tries, none counted - leaving it to you this attempt") end
+        return false
+    end
+    if math.abs(px - c) < w * 0.3 and now - F.lastQteTap > 0.5 then
+        local method = QTE_METHODS[F.qteMethod]
+        F.lastQteTap = now
+        F.qteTries = F.qteTries + 1
+        local sentBefore = F.lastSend and F.lastSend.t or -10
+        tapMethod(method)
+        log(string.format("QTE: tapped (%s) needle %.0f moving %.0f px/s, green %.0f-%.0f", method, x, v, zl, zr))
+        task.delay(0.35, function()
+            if F.lastSend and F.lastSend.t > sentBefore then
+                F.qteDone = true
+                log("QTE: counted -> game sent " .. F.lastSend.nm .. "(" .. F.lastSend.kind .. ")")
+            else
+                F.qteMethod = F.qteMethod % #QTE_METHODS + 1
+                log("QTE: " .. method .. " didn't count - next pass tries " .. QTE_METHODS[F.qteMethod])
+            end
+        end)
+    end
+    return true
+end
+
+-- run-up taps, checked: if your taps stop turning into ClickLogs it switches how it taps
+local function runUpStep(now)
+    local mode = RUN_MODES[F.runMode]
+    local rate = (mode == "screen 9/s long press") and 9 or cfg.burst
+    local interval = 1 / rate
+    if nextPress < now - interval then nextPress = now end
+    local guard = 0
+    while now >= nextPress and guard < 3 do
+        guard = guard + 1
+        local b = findRunButton()
+        if b then
+            if mode == "direct" and prepDirect(b) then
+                callDirect(b)
+            elseif mode == "screen 9/s long press" then
+                local x, y = btnCenter(b)
+                vtap(4104, x, y, 0.07)
+            else
+                screenTap(b)
+            end
+            F.runTaps = F.runTaps + 1
+        end
+        nextPress = nextPress + interval
+    end
+    if now - F.runCheckAt > 1 then
+        local taps, clicks = F.runTaps, clickCount - F.runClicks
+        if taps >= 8 then
+            if clicks < taps * 0.3 then
+                local old = mode
+                F.runMode = F.runMode % #RUN_MODES + 1
+                log(string.format("run-up: %.0f taps but only %.0f counted (%s) - switching to %s", taps, clicks, old, RUN_MODES[F.runMode]))
+            elseif not F.runOkLogged then
+                F.runOkLogged = true
+                log(string.format("run-up: %s works (%.0f taps, %.0f counted)", mode, taps, clicks))
+            end
+        end
+        F.runCheckAt = now
+        F.runTaps, F.runClicks = 0, clickCount
+    end
+end
+
+local function fieldStep(now, root, spd)
+    if curPhase ~= F.phase then
+        F.phase = curPhase
+        F.qteDone, F.qteTries, F.jumped, F.hist, F.qte, F.qteGaveUp = false, 0, false, {}, nil, false
+        F.runOkLogged = false
+    end
+    gmStep(now)
+    local p = readPrompts(now)
+    if p.text and not F.promptSeen[p.text .. curPhase] then
+        F.promptSeen[p.text .. curPhase] = true
+        log("field prompt: '" .. p.text .. "' (" .. curPhase .. ")")
+    end
+    local qte = false
+    if not F.qteDone then qte = qteStep(now) end
+    if p.runFaster and not qte then runUpStep(now) end
+    if p.jumpNow and not F.jumped and cfg.autoJump then
+        F.jumped = true
+        local sentBefore = F.lastSend and F.lastSend.t or -10
+        tapMethod("jump button")
+        log("jump: JUMP! on screen -> tapped the jump button")
+        task.delay(0.4, function()
+            if F.lastSend and F.lastSend.t > sentBefore then
+                log("jump: game sent " .. F.lastSend.nm .. "(" .. F.lastSend.kind .. ")")
+            else
+                log("jump: nothing sent within 0.4s - the jump may be a different button")
+            end
+        end)
+    end
+end
+
+-- every input you make during a field event, with what's moving on screen at that moment
+hooks.onUserInput = function(label)
+    if curKind == "field" then
+        log(string.format("field input: %s | %s | %s", label, curPhase, movingNow()))
+    end
+end
+
+local function stepAuto(now, root, spd)
+    if not auto then return end
+    if curKind == "field" and R.state == "running" and spd > 8 then curKind = "run" end
+    if curKind == "field" then
+        if R.fieldNoted ~= curEvent then
+            R.fieldNoted = curEvent
+            log("field event (" .. curEvent .. ")" .. (cfg.field and " - timing bar + run-up + jump on, recording what shows on screen" or " - assist off, still recording"))
+        end
+        R.state = "idle"
+        if cfg.field then fieldStep(now, root, spd) end
+        return
+    end
+    if R.state == "idle" or R.state == "done" then
+        if R.state == "done" and now - R.doneAt < 3 then return end
+        R.state = "waiting"
+        R.waitSince = now
+        R.lastWaitLog = 0
+        clockRunningAt = -10
+        readClock(now)
+        log(string.format("waiting for the gun | RUN button %s | race clock %s | event %s (%s)",
+            findRunButton() and "found" or "NOT FOUND", clockLabel and ("'" .. clockLabel.Text .. "'") or "not found",
+            curEvent, curKind))
+        return
+    end
+    if R.state == "waiting" then
+        if cfg.boost and curKind == "run" then holdBoost(now) end
+        -- the gun is the clock flipping to GO! (handled the instant it happens); these are backups
+        local clockRunning = now - clockRunningAt < 0.3 and now - R.waitSince > 0.2
+        if cfg.startMode == "now" then
+            goNow("start mode NOW")
+        elseif now - R.goTextAt < 0.6 then
+            goNow("GO text")
+        elseif clockRunning then
+            goNow(string.format("race clock counting (%s)", clockLabel and clockLabel.Text or "?"))
+        elseif now - userTappedRunAt < 0.5 then
+            goNow("you tapped RUN")
+        elseif now - (R.lastWaitLog or 0) > 3 then
+            R.lastWaitLog = now
+            log(string.format("waiting: clock %s | you %.1f | ws %.0f", clockLabel and ("'" .. clockLabel.Text .. "'") or "none", spd, humWS()))
+        end
+        return
+    end
+    if R.state == "running" then
+        -- presses at the current rate
+        local interval = 1 / clamp(cfg.rate, 2, 30)
+        if nextPress < now - interval then nextPress = now end
+        local guard = 0
+        while now >= nextPress and guard < 3 do
+            guard = guard + 1
+            press(now)
+            nextPress = nextPress + interval
+        end
+        if spd > R.topSpeed then R.topSpeed = spd end
+        local ws = humWS()
+        if ws > AR.cap then AR.cap = ws end
+        -- smart rate: flat out until you're at top speed, then the fewest presses that keep you there
+        if cfg.adapt and now - AR.lastAdj > 0.25 then
+            AR.lastAdj = now
+            if not R.capAt then
+                if ws >= AR.cap - 1 then
+                    R.capAt = now
+                    log(string.format("top speed (ws %.1f) after %.2fs, %d presses", ws, now - R.goAt, R.presses))
+                end
+            elseif ws < AR.cap - 1.5 then
+                cfg.rate = math.min(cfg.maxRate, cfg.rate + 1)
+            elseif ws >= AR.cap - 0.3 then
+                cfg.rate = math.max(cfg.minRate, cfg.rate - 0.25)
+            end
+        end
+        if now - R.startT > 2 and spd < 2 then
+            R.slowSince = R.slowSince or now
+            if now - R.slowSince > 1.5 then
+                R.state = "done"
+                R.doneAt = now
+                log(string.format("race over | reaction %.3fs (gun -> first press) | top speed %.1f | %d presses | holding rate at the end %.1f/s | clock '%s'",
+                    R.firstPressAt and (R.firstPressAt - R.goAt) or -1, R.topSpeed, R.presses, cfg.rate,
+                    clockLabel and clockLabel.Text or "?"))
+            end
+        else
+            R.slowSince = nil
+        end
+    end
+end
+
+-- a GO text anywhere else on screen (backup for the clock signal)
+local function checkGoText(now)
+    readClock(now)
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("TextLabel") and not d:FindFirstAncestor(GUI_NAME) then
+            if isGoText(d.Text) and visibleChain(d) then
+                if now - R.goTextAt > 3 then log("text GO seen (" .. d:GetFullName() .. ")") end
+                R.goTextAt = now
+                return
+            end
+        end
+    end
+end
+
+-- ===================== loops =====================
+local secSpeedSum, secSpeedN = 0, 0
+connect(RunService.Heartbeat, function()
+    if not alive then return end
+    local now = os.clock()
+    local _, _, root = charParts()
+    local spd = root and flat(root.AssemblyLinearVelocity).Magnitude or 0
+    secSpeedSum, secSpeedN = secSpeedSum + spd, secSpeedN + 1
+    pollMeters(now)
+    if root then
+        local ok, err = pcall(stepAuto, now, root, spd)
+        if not ok then log("auto error: " .. tostring(err)) end
+    end
+    if curKind == "field" and not (auto and cfg.field) then
+        local ok, err = pcall(gmStep, now)
+        if not ok then log("recorder error: " .. tostring(err)) end
+    end
+end)
+
+local lastSec, lastText, lastEv, lastMeterScan, lastGo = os.clock(), 0, 0, 0, 0
+connect(RunService.Heartbeat, function()
+    if not alive then return end
+    local now = os.clock()
+    if now - lastEv > 0.3 then
+        lastEv = now
+        pcall(updateEvent)
+    end
+    if auto and R.state == "waiting" and now - lastGo > 0.1 then
+        lastGo = now
+        pcall(checkGoText, now)
+    end
+    if auto and R.state == "waiting" then pcall(readClock, now) end
+    if now - lastText > 0.5 then
+        lastText = now
+        pcall(scanTexts)
+    end
+    if now - lastMeterScan > 3 then
+        lastMeterScan = now
+        pcall(scanMeters)
+    end
+    if now - lastSec >= 1 then
+        local spd = secSpeedN > 0 and secSpeedSum / secSpeedN or 0
+        local inParts, remParts, mParts = {}, {}, {}
+        for k, n in pairs(secInputs) do inParts[#inParts + 1] = k .. "x" .. n end
+        for k, n in pairs(secRemotes) do remParts[#remParts + 1] = k .. "x" .. n end
+        for k, v in pairs(secMeters) do
+            mParts[#mParts + 1] = k .. "=" .. v
+            if #mParts >= 6 then break end
+        end
+        if #inParts > 0 or #remParts > 0 or spd > 1 or #mParts > 0 or (auto and R.state ~= "idle") then
+            local _, hum, _, cm = charParts()
+            local ws = (hum and hum.WalkSpeed) or (cm and cm.BaseMoveSpeed) or 0
+            log(string.format("1s | you: %s | sent: %s | speed %.1f | ws %.0f%s%s",
+                #inParts > 0 and table.concat(inParts, " ") or "-",
+                #remParts > 0 and table.concat(remParts, " ") or "-",
+                spd, tonumber(ws) or 0,
+                auto and string.format(" | auto %s %.1f/s", R.state, cfg.rate) or "",
+                #mParts > 0 and (" | meters: " .. table.concat(mParts, " ")) or ""))
+            for k in pairs(secRemotes) do
+                if remoteArgs[k] and not remoteArgs[k .. "#logged"] then
+                    remoteArgs[k .. "#logged"] = true
+                    log(string.format("  remote %s args: %s", k, remoteArgs[k]))
+                end
+            end
+        end
+        secInputs, secRemotes, secMeters = {}, {}, {}
+        secSpeedSum, secSpeedN = 0, 0
+        lastSec = now
+    end
+end)
+
+-- ===================== ui =====================
+local gui = Instance.new("ScreenGui")
+gui.Name = GUI_NAME
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+do
+    local okH, hui = pcall(function() return gethui and gethui() end)
+    local okP = okH and hui and pcall(function() gui.Parent = hui end)
+    if not (okP and gui.Parent) then gui.Parent = pg end
+end
+
+local W, FULL_H = 236, 182
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, W, 0, FULL_H)
+frame.Position = UDim2.new(0, 12, 0, 8)
+frame.BackgroundColor3 = Color3.fromRGB(22, 24, 32)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+panelRef = frame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, 0, 0, 22)
+title.BackgroundColor3 = Color3.fromRGB(35, 38, 52)
+title.BorderSizePixel = 0
+title.Text = "Auto Run " .. VERSION
+title.TextColor3 = Color3.fromRGB(230, 230, 230)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 12
+title.Active = true
+title.Parent = frame
+Instance.new("UICorner", title).CornerRadius = UDim.new(0, 8)
+
+do
+    local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+    title.InputBegan:Connect(function(input)
+        local ty = input.UserInputType
+        if ty == Enum.UserInputType.Touch or ty == Enum.UserInputType.MouseButton1 then
+            dragging, dragInput, dragStart, startPos = true, input, input.Position, frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    connect(UIS.InputChanged, function(input)
+        if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 22, 0, 22)
+minBtn.Position = UDim2.new(1, -22, 0, 0)
+minBtn.BackgroundTransparency = 1
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.fromRGB(230, 230, 230)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 16
+minBtn.ZIndex = 3
+minBtn.Parent = frame
+
+local statusLbl = Instance.new("TextLabel")
+statusLbl.Size = UDim2.new(1, -16, 0, 44)
+statusLbl.Position = UDim2.new(0, 8, 0, 25)
+statusLbl.BackgroundTransparency = 1
+statusLbl.TextColor3 = Color3.fromRGB(200, 205, 215)
+statusLbl.Font = Enum.Font.Gotham
+statusLbl.TextSize = 11
+statusLbl.TextWrapped = true
+statusLbl.TextXAlignment = Enum.TextXAlignment.Left
+statusLbl.TextYAlignment = Enum.TextYAlignment.Top
+statusLbl.Text = "starting..."
+statusLbl.Parent = frame
+
+local buttons = {}
+local function mkBtn(col, row, text, fn)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0, 70, 0, 22)
+    b.Position = UDim2.new(0, 8 + (col - 1) * 74, 0, 74 + (row - 1) * 26)
+    b.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+    b.BorderSizePixel = 0
+    b.Text = text
+    b.TextColor3 = Color3.fromRGB(235, 235, 235)
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.Parent = frame
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    b.MouseButton1Click:Connect(function() pcall(fn, b) end)
+    buttons[#buttons + 1] = b
+    return b
+end
+local function flash(b, text, back)
+    b.Text = text
+    task.delay(1.2, function() if b.Parent then b.Text = back end end)
+end
+
+local autoBtn = mkBtn(1, 1, "auto: off", function(b)
+    setAuto(not auto)
+end)
+local startBtn = mkBtn(2, 1, "start: watch", function(b)
+    cfg.startMode = (cfg.startMode == "watch") and "now" or "watch"
+    b.Text = "start: " .. cfg.startMode
+    log("start mode: " .. cfg.startMode .. (cfg.startMode == "now" and " (taps right away - practice / no-start events)" or ""))
+end)
+local rateBtn = mkBtn(3, 1, "rate: smart", function(b)
+    if cfg.adapt then
+        cfg.adapt = false
+        cfg.rate = 10
+    else
+        cfg.rate = cfg.rate + 2
+        if cfg.rate > 16 then cfg.adapt = true; cfg.rate = cfg.burst end
+    end
+    b.Text = cfg.adapt and "rate: smart" or string.format("rate: %d/s", cfg.rate)
+end)
+mkBtn(1, 2, "recon", function(b)
+    recon()
+    scanMeters()
+    log("meters tracked: " .. nMeters)
+    flash(b, copyLog() and "copied" or "saved", "recon")
+end)
+mkBtn(2, 2, "touch", function(b)
+    restoreTouch()
+    flash(b, "done", "touch")
+end)
+mkBtn(3, 2, "copy log", function(b)
+    flash(b, copyLog() and "copied" or "saved", "copy log")
+end)
+local unload
+mkBtn(1, 3, "unload", function() unload() end)
+mkBtn(2, 3, "tap: auto", function(b)
+    local order = { "auto", "direct", "screen" }
+    local idx = table.find(order, cfg.tapMode) or 1
+    cfg.tapMode = order[idx % #order + 1]
+    b.Text = "tap: " .. cfg.tapMode
+    log("tap mode: " .. cfg.tapMode .. (cfg.tapMode == "auto" and " (direct if it counts, else screen taps)" or ""))
+end)
+mkBtn(3, 3, "field: on", function(b)
+    cfg.field = not cfg.field
+    b.Text = "field: " .. (cfg.field and "on" or "off")
+    log("field assist " .. (cfg.field and "on (aim, run-up, jump)" or "off (field events are all yours, still recorded)"))
+end)
+mkBtn(1, 4, "boost: on", function(b)
+    cfg.boost = not cfg.boost
+    if not cfg.boost then releaseBoost("boost off") end
+    b.Text = "boost: " .. (cfg.boost and "on" or "off")
+    log("start boost " .. (cfg.boost and "on (hold jump in the blocks, let go on GO!)" or "off"))
+end)
+
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    frame.Size = UDim2.new(0, W, 0, minimized and 22 or FULL_H)
+    minBtn.Text = minimized and "+" or "-"
+    statusLbl.Visible = not minimized
+    for _, b in ipairs(buttons) do b.Visible = not minimized end
+end)
+
+local lastUI = 0
+connect(RunService.Heartbeat, function()
+    if not alive or minimized or os.clock() - lastUI < 0.25 then return end
+    lastUI = os.clock()
+    local _, _, root = charParts()
+    local spd = root and flat(root.AssemblyLinearVelocity).Magnitude or 0
+    local stateTxt
+    if not auto then
+        stateTxt = "auto off - watching you"
+    elseif curKind == "field" then
+        stateTxt = "field event - your turn (recording)"
+    else
+        stateTxt = ({ idle = "auto: walk to the line", waiting = "auto: waiting for the start",
+            running = "auto: RUNNING", done = "auto: finished" })[R.state] or R.state
+        if R.state == "waiting" then stateTxt = "auto: waiting for the gun" end
+    end
+    statusLbl.Text = string.format("%s\nevent: %s %s (%s)\nspeed %.1f | %.1f/s | press: %s",
+        stateTxt, curEvent, curPhase ~= "" and ("/ " .. curPhase) or "", curKind, spd, cfg.rate,
+        (cfg.tapMode == "screen" or direct.state == "no") and "screen" or (direct.state == "works" and "direct" or "testing"))
+    autoBtn.Text = auto and "auto: ON" or "auto: off"
+    autoBtn.BackgroundColor3 = auto and Color3.fromRGB(40, 120, 70) or Color3.fromRGB(45, 50, 65)
+    if cfg.adapt then rateBtn.Text = "rate: smart" end
+end)
+
+unload = function()
+    if not alive then return end
+    pcall(releaseBoost, "unload")
+    alive = false
+    auto = false
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(function() gui:Destroy() end)
+    G.RTnFRun = nil
+end
+G.RTnFRun = { unload = unload }
+
+log(string.format("loaded Auto Run %s | place %s | touch=%s | remote counter=%s", VERSION, tostring(game.PlaceId),
+    tostring(touchDevice), tostring(hooked)))
+task.delay(1, function()
+    if alive then
+        pcall(recon)
+        pcall(scanMeters)
+        log("meters tracked: " .. nMeters)
+    end
+end)
+
+end, function(e)
+    return tostring(e) .. "\n" .. tostring(debug.traceback())
+end)
+if not startOk then showStartError(startErr) end
