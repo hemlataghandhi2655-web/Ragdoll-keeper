@@ -1,4 +1,16 @@
 -- Ragdoll Track n Field | Auto Run v4  (Delta, mobile) - sprints done the Realistic Athletics way
+-- v6 (your 800m + 60m log):
+--   * the start boost never fired: after heat 1 the race clock kept counting, v5 took that as a
+--     gun and "ran" through RESULTS, so it was still mid-fake-race when you got in the blocks for
+--     heat 2 (tapping at 9/s in the blocks, no boost, slow real start - still ran 5.863)
+--   * the clock-counting backup is gone. races now go by the Phase label: HEAT n arms it,
+--     RESULTS / CEREMONY / INTERMISSION stand it down, and it stays done after your finish
+--   * it only runs heats you're in: your "HOLD JUMP" tip in the blocks = you're in. in the 800m and
+--     60m heat 1 you weren't racing - it ran your guy into a wall. if the game starts streaming your
+--     race position after GO anyway (NetSyncRelay), it joins late instead of sitting out
+--   * getting knocked over no longer counts as "race over" (it stopped tapping on a 1.5s slowdown)
+--   * boost chip: "let go" (release on GO!) / "hold" (keep holding 0.5s past GO!) / off. every start
+--     logs walkspeed 0.5s and 1s after the gun so you can see which style starts faster
 -- v5 (your 60m + pole vault logs): the 60m was 6.491s with a 0.000s reaction off the gun.
 --   * START BOOST ("HOLD JUMP FOR A BETTER START"): holds the jump button in the blocks and lets go
 --     on the same frame as GO!, then logs the start result text (chip "boost")
@@ -41,7 +53,7 @@
 -- (still: every press sends ClickLog to the server and the game has an anti-cheat. Nothing here
 --  hides from it; auto turns itself off if the server sends an anti-cheat message)
 
-local VERSION = "v5"
+local VERSION = "v6"
 
 local function showStartError(msg)
     msg = tostring(msg)
@@ -567,9 +579,10 @@ end
 -- rate = RUN presses per second. "smart": sprint off the gun, then hold the top speed with as few
 -- presses as it takes. fixed rates are there to compare.
 local cfg = { adapt = true, rate = 16, startMode = "watch", tapMode = "auto",
-    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = true }
+    burst = 16, minRate = 9, maxRate = 18, field = true, autoJump = true, boost = "release" }
 local R = { state = "idle", startT = 0, slowSince = nil, topSpeed = 0, goTextAt = -10, doneAt = 0,
-    fieldNoted = nil, goAt = nil, firstPressAt = nil, capAt = nil, presses = 0 }
+    fieldNoted = nil, goAt = nil, firstPressAt = nil, capAt = nil, presses = 0,
+    phase = nil, inHeat = false, syncAt = -10, syncStartAt = -10, tipAt = -10, tipLabel = nil, autoOnAt = -10 }
 local nextPress, pressN = 0, 0
 local AR = { lastAdj = 0, cap = 63.5 }
 local runBtn = nil
@@ -691,6 +704,11 @@ end
 local prevOnSend = hooks.onSend
 hooks.onSend = function(nm, ...)
     if nm == "ClickLog" then direct.clickLogAt = os.clock() end
+    if nm == "NetSyncRelay" then
+        local t = os.clock()
+        if t - R.syncAt > 1 then R.syncStartAt = t end   -- a fresh stream = a race just started
+        R.syncAt = t
+    end
     if prevOnSend then prevOnSend(nm, ...) end
 end
 
@@ -700,6 +718,7 @@ local function setAuto(on)
     auto = on
     if on then
         R.state = "idle"
+        R.phase, R.inHeat, R.autoOnAt = nil, false, os.clock()
         log(string.format("auto ON (start: %s, presses: %s, tap: %s)", cfg.startMode,
             cfg.adapt and "smart" or (cfg.rate .. "/s"), cfg.tapMode))
     else
@@ -769,11 +788,20 @@ local function jumpButton()
     end
     return nil
 end
+-- the "HOLD JUMP FOR A BETTER START" tip only shows when YOU are in the blocks for this heat
 local function holdTipVisible()
-    for _, d in ipairs(pg:GetDescendants()) do
-        if d:IsA("TextLabel") and string.lower(d.Text):find("hold jump", 1, true) and visibleChain(d) then return true end
+    local t = R.tipLabel
+    if not (t and t.Parent) then
+        t = pg:FindFirstChild("HoldTip", true)
+        if not (t and t:IsA("TextLabel")) then
+            t = nil
+            for _, d in ipairs(pg:GetDescendants()) do
+                if d:IsA("TextLabel") and string.lower(d.Text):find("hold jump", 1, true) then t = d break end
+            end
+        end
+        R.tipLabel = t
     end
-    return false
+    return t ~= nil and t.Text ~= "" and visibleChain(t)
 end
 releaseBoost = function(why)
     if R.boostHeld and VIM then
@@ -783,20 +811,23 @@ releaseBoost = function(why)
     R.boostHeld = nil
 end
 local function holdBoost(now)
-    if R.boostHeld or not VIM or now - (R.boostTried or -10) < 2 then return end
+    if R.boostHeld or not VIM or now - (R.boostTried or -10) < 1 then return end
     R.boostTried = now
-    if not holdTipVisible() then return end
     local jb = jumpButton()
     if not jb then return end
     local x, y = btnCenter(jb)
     markVirtual(x, y)
     pcall(VIM.SendTouchEvent, VIM, 4120, 0, x, y)
     R.boostHeld = { x = x, y = y, t = now }
-    log("boost: holding jump in the blocks")
+    log("boost: holding jump in the blocks (" .. (cfg.boost == "hold" and "keeps holding 0.5s past GO" or "lets go on GO") .. ")")
 end
-local function resultText()
-    local r = pg:FindFirstChild("Result", true)
-    return (r and r:IsA("TextLabel")) and r.Text or nil
+local function endRace(why)
+    if R.state ~= "running" then return end
+    R.state = "done"
+    R.doneAt = os.clock()
+    log(string.format("race over (%s) | reaction %.3fs | top speed %.1f | %d presses | to top speed %s | clock '%s'",
+        why, R.firstPressAt and (R.firstPressAt - R.goAt) or -1, R.topSpeed, R.presses,
+        R.capAt and string.format("%.2fs", R.capAt - R.goAt) or "never", clockLabel and clockLabel.Text or "?"))
 end
 -- your game reports the finish (FinishReport: place-ish number, your time) - stop pressing right there
 hooks.onFinish = function(a, b)
@@ -811,9 +842,20 @@ hooks.onFinish = function(a, b)
     end
 end
 
-goNow = function(how)
+goNow = function(how, force)
     local now = os.clock()
-    releaseBoost("GO")
+    if R.state ~= "waiting" then return end
+    if not force and not R.inHeat then
+        R.state = "out"
+        R.outAt = now
+        log("GO (" .. how .. ") but you're not in this heat (no start blocks for you) - sitting it out")
+        return
+    end
+    if cfg.boost == "hold" and R.boostHeld then
+        task.delay(0.5, function() releaseBoost("0.5s after GO") end)
+    else
+        releaseBoost("GO")
+    end
     R.state = "running"
     R.startT = now
     R.goAt = now
@@ -827,9 +869,14 @@ goNow = function(how)
     press(now)                     -- first press this very frame
     nextPress = now + 1 / clamp(cfg.rate, 2, 30)
     log("GO: " .. how)
-    task.delay(1.0, function()
-        local r = resultText()
-        if r and r ~= "" then log("start result: '" .. r .. "'") end
+    -- how good the start was: walkspeed 0.5s / 1s after the gun (compare boost styles with this)
+    local w0 = humWS()
+    task.delay(0.5, function()
+        local w1 = humWS()
+        task.delay(0.5, function()
+            log(string.format("start: ws %.0f at the gun -> %.0f after 0.5s -> %.0f after 1s (boost %s)", w0, w1, humWS(),
+                tostring(cfg.boost)))
+        end)
     end)
 end
 
@@ -1170,6 +1217,18 @@ hooks.onUserInput = function(label)
     end
 end
 
+local NOT_RACE = { "result", "ceremony", "intermission", "lobby", "vote", "voting", "break", "podium", "award",
+    "waiting", "loading", "next" }
+local function isRacePhase(ph)
+    if curKind ~= "run" then return false end
+    local p = string.lower(ph or "")
+    if p == "" or p == "?" then return true end
+    for _, w in ipairs(NOT_RACE) do
+        if p:find(w, 1, true) then return false end
+    end
+    return true
+end
+
 local function stepAuto(now, root, spd)
     if not auto then return end
     if curKind == "field" and R.state == "running" and spd > 8 then curKind = "run" end
@@ -1182,8 +1241,35 @@ local function stepAuto(now, root, spd)
         if cfg.field then fieldStep(now, root, spd) end
         return
     end
-    if R.state == "idle" or R.state == "done" then
-        if R.state == "done" and now - R.doneAt < 3 then return end
+    -- a new phase (HEAT 1 -> RESULTS -> HEAT 2 ...) resets everything; only race phases get armed
+    if curPhase ~= R.phase then
+        R.phase = curPhase
+        if R.state == "running" and not (isRacePhase(curPhase) and now - R.syncAt < 1) then
+            endRace("phase -> " .. curPhase)
+        end
+        if R.state ~= "running" then
+            releaseBoost("new phase")
+            R.state = "idle"
+            R.inHeat = false
+        end
+    end
+    if R.state ~= "running" and not isRacePhase(curPhase) then
+        if R.state ~= "idle" then releaseBoost("not a race phase") R.state = "idle" end
+        if now - (R.lastIdleLog or 0) > 10 then
+            R.lastIdleLog = now
+            log("between races (" .. curPhase .. ") - waiting for the next heat")
+        end
+        return
+    end
+    if R.state == "done" or R.state == "out" then
+        -- out: GO went without you. if the game starts streaming your race position anyway, join late
+        if R.state == "out" and now - R.syncAt < 0.3 and now - R.outAt < 5 and R.syncStartAt > R.outAt - 1 then
+            R.state = "waiting"
+            goNow("you ARE in it after all (race sync started) - late start", true)
+        end
+        return
+    end
+    if R.state == "idle" then
         R.state = "waiting"
         R.waitSince = now
         R.lastWaitLog = 0
@@ -1195,17 +1281,26 @@ local function stepAuto(now, root, spd)
         return
     end
     if R.state == "waiting" then
-        if cfg.boost and curKind == "run" then holdBoost(now) end
+        -- are you in this heat? (your start-blocks tip is up)
+        if now - R.tipAt > 0.25 then
+            R.tipAt = now
+            local tip = holdTipVisible()
+            if tip and not R.inHeat then
+                R.inHeat = true
+                log("you're in this heat (" .. curPhase .. ") - in the blocks")
+            end
+            if tip and cfg.boost ~= "off" then holdBoost(now) end
+        end
+        if R.boostHeld then pcall(gmStep, now) end   -- records any start meter while holding
         -- the gun is the clock flipping to GO! (handled the instant it happens); these are backups
-        local clockRunning = now - clockRunningAt < 0.3 and now - R.waitSince > 0.2
         if cfg.startMode == "now" then
-            goNow("start mode NOW")
+            goNow("start mode NOW", true)
         elseif now - R.goTextAt < 0.6 then
             goNow("GO text")
-        elseif clockRunning then
-            goNow(string.format("race clock counting (%s)", clockLabel and clockLabel.Text or "?"))
+        elseif now - R.syncAt < 0.3 and (R.syncStartAt > R.waitSince or now - R.autoOnAt < 2) then
+            goNow("race already going (your race position is streaming)", true)
         elseif now - userTappedRunAt < 0.5 then
-            goNow("you tapped RUN")
+            goNow("you tapped RUN", true)
         elseif now - (R.lastWaitLog or 0) > 3 then
             R.lastWaitLog = now
             log(string.format("waiting: clock %s | you %.1f | ws %.0f", clockLabel and ("'" .. clockLabel.Text .. "'") or "none", spd, humWS()))
@@ -1239,18 +1334,8 @@ local function stepAuto(now, root, spd)
                 cfg.rate = math.max(cfg.minRate, cfg.rate - 0.25)
             end
         end
-        if now - R.startT > 2 and spd < 2 then
-            R.slowSince = R.slowSince or now
-            if now - R.slowSince > 1.5 then
-                R.state = "done"
-                R.doneAt = now
-                log(string.format("race over | reaction %.3fs (gun -> first press) | top speed %.1f | %d presses | holding rate at the end %.1f/s | clock '%s'",
-                    R.firstPressAt and (R.firstPressAt - R.goAt) or -1, R.topSpeed, R.presses, cfg.rate,
-                    clockLabel and clockLabel.Text or "?"))
-            end
-        else
-            R.slowSince = nil
-        end
+        -- ends on your finish (FinishReport) or the phase changing. getting knocked over doesn't end it
+        if now - R.startT > 240 then endRace("4 min safety stop") end
     end
 end
 
@@ -1483,11 +1568,12 @@ mkBtn(3, 3, "field: on", function(b)
     b.Text = "field: " .. (cfg.field and "on" or "off")
     log("field assist " .. (cfg.field and "on (aim, run-up, jump)" or "off (field events are all yours, still recorded)"))
 end)
-mkBtn(1, 4, "boost: on", function(b)
-    cfg.boost = not cfg.boost
-    if not cfg.boost then releaseBoost("boost off") end
-    b.Text = "boost: " .. (cfg.boost and "on" or "off")
-    log("start boost " .. (cfg.boost and "on (hold jump in the blocks, let go on GO!)" or "off"))
+mkBtn(1, 4, "boost: let go", function(b)
+    cfg.boost = (cfg.boost == "release" and "hold") or (cfg.boost == "hold" and "off") or "release"
+    if cfg.boost == "off" then releaseBoost("boost off") end
+    b.Text = ({ release = "boost: let go", hold = "boost: hold", off = "boost: off" })[cfg.boost]
+    log("start boost: " .. ({ release = "hold jump in the blocks, let go on GO!",
+        hold = "hold jump in the blocks, keep holding 0.5s past GO!", off = "off" })[cfg.boost])
 end)
 
 local minimized = false
@@ -1511,9 +1597,11 @@ connect(RunService.Heartbeat, function()
     elseif curKind == "field" then
         stateTxt = "field event - your turn (recording)"
     else
-        stateTxt = ({ idle = "auto: walk to the line", waiting = "auto: waiting for the start",
-            running = "auto: RUNNING", done = "auto: finished" })[R.state] or R.state
-        if R.state == "waiting" then stateTxt = "auto: waiting for the gun" end
+        stateTxt = ({ idle = "auto: between races", waiting = "auto: waiting for the start",
+            running = "auto: RUNNING", done = "auto: finished", out = "auto: not your heat" })[R.state] or R.state
+        if R.state == "waiting" then
+            stateTxt = R.boostHeld and "auto: in the blocks, holding jump" or (R.inHeat and "auto: in the blocks" or "auto: waiting for the gun")
+        end
     end
     statusLbl.Text = string.format("%s\nevent: %s %s (%s)\nspeed %.1f | %.1f/s | press: %s",
         stateTxt, curEvent, curPhase ~= "" and ("/ " .. curPhase) or "", curKind, spd, cfg.rate,
